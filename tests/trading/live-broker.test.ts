@@ -5,7 +5,7 @@
 import { and, eq } from 'drizzle-orm'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Db } from '@/lib/db/client'
-import { agents, coinbaseConnections, ledgers, orders, subscriptions, user } from '@/lib/db/schema'
+import { agents, auditEvents, coinbaseConnections, ledgers, orders, positions, subscriptions, user } from '@/lib/db/schema'
 import { OrderOutcomeUnknownError } from '@/lib/trading/broker'
 import type { DeskReport } from '@/lib/trading/desk'
 import { dec } from '@/lib/trading/money'
@@ -43,6 +43,7 @@ let exchange: {
   accounts: (nth: number, cursor: string | null) => Reply
   create: (body: CreateBody) => Reply
   order: (id: string) => Reply
+  list: (query: URLSearchParams) => Reply
 }
 interface CreateBody {
   client_order_id: string
@@ -66,6 +67,8 @@ beforeEach(() => {
       const { base_size, limit_price } = lastCreate!.order_configuration.sor_limit_ioc
       return { body: { order: { order_id: id, status: 'FILLED', filled_size: base_size, average_filled_price: limit_price, filled_value: dec(base_size).times(limit_price).toFixed(), total_fees: '0.25' } } }
     },
+    // By default the exchange lists no orders at all.
+    list: () => ({ body: { orders: [], has_next: false, cursor: '' } }),
   }
   let accountReads = 0
   vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
@@ -79,7 +82,8 @@ beforeEach(() => {
     else if (url.pathname === '/api/v3/brokerage/orders' && method === 'POST') {
       lastCreate = JSON.parse(String(init!.body)) as CreateBody
       reply = exchange.create(lastCreate)
-    } else if (url.pathname.startsWith('/api/v3/brokerage/orders/historical/')) reply = exchange.order(decodeURIComponent(url.pathname.split('/').pop()!))
+    } else if (url.pathname === '/api/v3/brokerage/orders/historical/batch') reply = exchange.list(url.searchParams)
+    else if (url.pathname.startsWith('/api/v3/brokerage/orders/historical/')) reply = exchange.order(decodeURIComponent(url.pathname.split('/').pop()!))
     else throw new Error(`Unexpected request: ${method} ${url.pathname}`)
     if (reply instanceof Error) throw reply
     return new Response(JSON.stringify(reply.body ?? {}), { status: reply.status ?? 200 })
@@ -220,6 +224,147 @@ describe('an order whose outcome is unknown', () => {
     expect(run.summary).toMatchObject({ stopped: 'order_outcome_unknown' })
     const [accepted] = await ordersOf(agentId)
     expect(accepted).toMatchObject({ status: 'submitted', exchangeOrderId: 'ex-accepted-9', completedAt: null })
+  })
+})
+
+/** A live BTC buy an earlier run sent `minutesAgo` and never learned the outcome of. */
+async function unsettled(agentId: string, userId: string, order: { clientOrderId: string; minutesAgo: number; exchangeOrderId?: string }) {
+  const sentAt = new Date(Date.now() - order.minutesAgo * 60_000)
+  const values = { agentId, userId, ledger: 'live' as const, clientOrderId: order.clientOrderId, productId: 'BTC-USD', side: 'BUY' as const, status: 'submitted' as const, baseSize: '0.001', limitPrice: '60100.00', notionalUsd: '60.10', reason: 'test', riskChecks: [] }
+  const [row] = await db.insert(orders).values({ ...values, exchangeOrderId: order.exchangeOrderId ?? null, error: 'The operation was aborted due to timeout', createdAt: sentAt, submittedAt: sentAt }).returning()
+  return row!
+}
+/** An order as the exchange reports it: by default 0.001 BTC bought for $60 with a $0.36 fee. */
+const reported = (clientOrderId: string, over: Record<string, unknown> = {}) => ({ order_id: `ex-${clientOrderId}`, client_order_id: clientOrderId, product_id: 'BTC-USD', side: 'BUY', status: 'FILLED', filled_size: '0.001', average_filled_price: '60000', filled_value: '60', total_fees: '0.36', ...over })
+const liveBook = async (agentId: string) => (await db.select().from(ledgers).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live'))))[0]!
+const held = (agentId: string) => db.select().from(positions).where(and(eq(positions.agentId, agentId), eq(positions.ledger, 'live')))
+const audited = (orderId: string, action: string) => db.select().from(auditEvents).where(and(eq(auditEvents.targetId, orderId), eq(auditEvents.action, action)))
+const listings = () => requests.filter((r) => r.path.startsWith('/api/v3/brokerage/orders/historical/batch'))
+
+describe('an unsettled order the exchange gave an id to', () => {
+  it('is booked into the live book when the exchange now reports it filled, and the run then trades', async () => {
+    const { userId, agentId } = await liveAgent('u_settle_filled')
+    const old = await unsettled(agentId, userId, { clientOrderId: 'sc-old-filled', exchangeOrderId: 'ex-old-filled', minutesAgo: 30 })
+    const fresh = exchange.order
+    exchange.order = (id) => (id === 'ex-old-filled' ? { body: { order: reported('sc-old-filled', { order_id: id }) } } : fresh(id))
+
+    const run = await runAgentTick(db, agentId, desk({ 'ETH-USD': 1 }), 'scheduled')
+    expect(run).toMatchObject({ outcome: 'ok', summary: { approved: 1, filled: 1 } })
+    // It was read by its id, before anything new was sent, and nothing was searched for.
+    expect(requests.findIndex((r) => r.path === '/api/v3/brokerage/orders/historical/ex-old-filled')).toBeLessThan(requests.findIndex((r) => r.method === 'POST'))
+    expect(listings()).toHaveLength(0)
+    expect(created()).toHaveLength(1)
+
+    const rows = await ordersOf(agentId)
+    const settled = rows.find((o) => o.id === old.id)!
+    const next = rows.find((o) => o.id !== old.id)!
+    expect(settled).toMatchObject({ status: 'filled', exchangeOrderId: 'ex-old-filled' })
+    expect(settled.completedAt).not.toBeNull()
+    expect([dec(settled.filledBaseSize!).toFixed(), dec(settled.filledQuoteUsd!).toFixed(), dec(settled.feeUsd!).toFixed()]).toEqual(['0.001', '60', '0.36'])
+    expect(next).toMatchObject({ status: 'filled', productId: 'ETH-USD' })
+    const btc = (await held(agentId)).find((p) => p.productId === 'BTC-USD')!
+    expect([dec(btc.qty).toFixed(), dec(btc.costUsd).toFixed()]).toEqual(['0.001', '60.36'])
+    expect(dec((await liveBook(agentId)).cashUsd).eq(dec(1000).minus('60.36').minus(next.filledQuoteUsd!).minus(next.feeUsd!))).toBe(true)
+    expect(await audited(old.id, 'agent.order.filled')).toHaveLength(1)
+  })
+
+  it('is closed without touching the book when the exchange reports it cancelled with no fill', async () => {
+    const { userId, agentId } = await liveAgent('u_settle_cancelled')
+    const old = await unsettled(agentId, userId, { clientOrderId: 'sc-old-cancelled', exchangeOrderId: 'ex-old-cancelled', minutesAgo: 30 })
+    exchange.order = (id) => ({ body: { order: reported('sc-old-cancelled', { order_id: id, status: 'CANCELLED', filled_size: '0', filled_value: '0', average_filled_price: '0', total_fees: '0' }) } })
+
+    const run = await runAgentTick(db, agentId, desk({}), 'scheduled')
+    expect(run.outcome).toBe('no_trades')
+    const [closed] = await ordersOf(agentId)
+    expect(closed).toMatchObject({ id: old.id, status: 'cancelled', exchangeOrderId: 'ex-old-cancelled' })
+    expect(dec(closed!.filledBaseSize).eq(0)).toBe(true)
+    expect(closed!.completedAt).not.toBeNull()
+    expect(dec((await liveBook(agentId)).cashUsd).eq(1000)).toBe(true)
+    expect(await held(agentId)).toHaveLength(0)
+    expect(created()).toHaveLength(0)
+  })
+
+  it('stays unsettled and keeps blocking while the exchange reports it still open', async () => {
+    const { userId, agentId } = await liveAgent('u_settle_open')
+    await unsettled(agentId, userId, { clientOrderId: 'sc-old-open', exchangeOrderId: 'ex-old-open', minutesAgo: 30 })
+    exchange.order = (id) => ({ body: { order: reported('sc-old-open', { order_id: id, status: 'OPEN', filled_size: '0', filled_value: '0', total_fees: '0' }) } })
+
+    const run = await runAgentTick(db, agentId, desk({ 'ETH-USD': 1 }), 'scheduled')
+    expect(run).toMatchObject({ outcome: 'skipped', summary: { note: expect.stringMatching(/still unsettled/) } })
+    expect((await ordersOf(agentId)).map((o) => o.status)).toEqual(['submitted'])
+    expect(created()).toHaveLength(0)
+  })
+})
+
+describe('an unsettled order with no exchange id', () => {
+  it('is failed as never placed, and stops blocking, when the exchange lists no such order ten minutes on', async () => {
+    const { userId, agentId } = await liveAgent('u_never_placed')
+    const old = await unsettled(agentId, userId, { clientOrderId: 'sc-old-never', minutesAgo: 15 })
+
+    const run = await runAgentTick(db, agentId, desk({ 'ETH-USD': 1 }), 'scheduled')
+    expect(run).toMatchObject({ outcome: 'ok', summary: { approved: 1, filled: 1 } })
+    // The search: that product's orders since shortly before ours was recorded.
+    const since = new Date(old.createdAt.getTime() - 5 * 60_000).toISOString()
+    expect(listings().map((r) => r.path)).toEqual([`/api/v3/brokerage/orders/historical/batch?product_ids=BTC-USD&start_date=${encodeURIComponent(since)}&limit=100`])
+
+    const rows = await ordersOf(agentId)
+    const closed = rows.find((o) => o.id === old.id)!
+    expect(closed).toMatchObject({ status: 'failed', exchangeOrderId: null })
+    expect(dec(closed.filledBaseSize).eq(0)).toBe(true)
+    expect(closed.error).toMatch(/never placed/i)
+    expect(closed.completedAt).not.toBeNull()
+    expect(await audited(old.id, 'agent.order.never_placed')).toHaveLength(1)
+    // Nothing was booked for it, and it was not sent again: the one request that created an order is the new ETH buy.
+    expect((await held(agentId)).map((p) => p.productId)).toEqual(['ETH-USD'])
+    expect(created()).toHaveLength(1)
+    expect(lastCreate).toMatchObject({ product_id: 'ETH-USD' })
+    expect(lastCreate!.client_order_id).not.toBe('sc-old-never')
+  })
+
+  it('still blocks while it is younger than ten minutes, even though the exchange does not list it', async () => {
+    const { userId, agentId } = await liveAgent('u_too_young')
+    await unsettled(agentId, userId, { clientOrderId: 'sc-old-young', minutesAgo: 2 })
+
+    const run = await runAgentTick(db, agentId, desk({ 'ETH-USD': 1 }), 'scheduled')
+    expect(run).toMatchObject({ outcome: 'skipped', summary: { note: expect.stringMatching(/still unsettled/) } })
+    expect(listings()).toHaveLength(1)
+    expect(await ordersOf(agentId)).toMatchObject([{ status: 'submitted', completedAt: null }])
+    expect(created()).toHaveLength(0)
+  })
+
+  it.each([
+    ['the exchange cannot be asked', (): Reply => ({ status: 503 })],
+    ['the list says more orders follow but gives no way to read them', (): Reply => ({ body: { orders: [], has_next: true, cursor: '' } })],
+    ['the list does not say whether more orders follow', (): Reply => ({ body: { orders: [] } })],
+  ])('still blocks, however old it is, when %s', async (_case, list) => {
+    const { userId, agentId } = await liveAgent(`u_cannot_ask_${_case.length}`)
+    await unsettled(agentId, userId, { clientOrderId: `sc-old-unasked-${_case.length}`, minutesAgo: 600 })
+    exchange.list = list
+
+    const run = await runAgentTick(db, agentId, desk({ 'ETH-USD': 1 }), 'scheduled')
+    expect(run.outcome).toBe('skipped')
+    expect(await ordersOf(agentId)).toMatchObject([{ status: 'submitted', completedAt: null }])
+    expect(created()).toHaveLength(0)
+  })
+
+  it('is found by its client order id and booked once, even when reconciling runs twice', async () => {
+    const { userId, agentId } = await liveAgent('u_found_by_client_id')
+    const old = await unsettled(agentId, userId, { clientOrderId: 'sc-old-found', minutesAgo: 15 })
+    // The order is on the second page, behind somebody else's.
+    exchange.list = (query) => (query.get('cursor') === null ? { body: { orders: [reported('sc-not-ours')], has_next: true, cursor: 'page/2' } } : { body: { orders: [reported('sc-old-found')], has_next: false, cursor: '' } })
+
+    expect((await runAgentTick(db, agentId, desk({}), 'scheduled')).outcome).toBe('no_trades')
+    expect(listings().map((r) => new URLSearchParams(r.path.split('?')[1]).get('cursor'))).toEqual([null, 'page/2'])
+    expect((await runAgentTick(db, agentId, desk({}), 'scheduled')).outcome).toBe('no_trades')
+    // The second run had nothing left to ask about.
+    expect(listings()).toHaveLength(2)
+
+    expect(await ordersOf(agentId)).toMatchObject([{ id: old.id, status: 'filled', exchangeOrderId: 'ex-sc-old-found' }])
+    const [btc] = await held(agentId)
+    expect([btc!.productId, dec(btc!.qty).toFixed(), dec(btc!.costUsd).toFixed()]).toEqual(['BTC-USD', '0.001', '60.36'])
+    expect(dec((await liveBook(agentId)).cashUsd).toFixed()).toBe('939.64')
+    expect(await audited(old.id, 'agent.order.filled')).toHaveLength(1)
+    expect(created()).toHaveLength(0)
   })
 })
 

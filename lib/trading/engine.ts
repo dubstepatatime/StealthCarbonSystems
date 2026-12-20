@@ -13,7 +13,7 @@ import { and, desc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizz
 import { effectivePlan } from '@/lib/billing/plans'
 import { createCoinbaseBroker } from '@/lib/coinbase/api'
 import { getConnectionView } from '@/lib/coinbase/connection'
-import type { Db } from '@/lib/db/client'
+import type { Db, DbOrTx } from '@/lib/db/client'
 import { agentRuns, agents, equitySnapshots, ledgers, orders, positions, platformFlags, subscriptions, user, type AgentRunSummary } from '@/lib/db/schema'
 import { env } from '@/lib/env'
 import { audit } from '@/lib/security/audit'
@@ -25,7 +25,7 @@ import { dec, maxBig, toDecimalString, usd, ZERO, type Big } from './money'
 import { createPaperBroker } from './paper-broker'
 import { applyFill } from './portfolio'
 import { checkHalts, evaluateIntent, HALT_MESSAGES, type RiskContext } from './risk'
-import type { AgentPortfolio, Ledger, OrderStatus, RiskDecision, TradeIntent } from './types'
+import type { AgentPortfolio, Ledger, OrderStatus, RiskDecision, Side, TradeIntent } from './types'
 
 type Agent = typeof agents.$inferSelect
 const utcDay = (d: Date) => d.toISOString().slice(0, 10)
@@ -72,7 +72,7 @@ export async function loadPortfolio(db: Db, agentId: string, ledger: Ledger): Pr
   return { cashUsd: dec(book?.cashUsd ?? '0'), positions: Object.fromEntries(rows.filter((r) => dec(r.qty).gt(0)).map((r) => [r.productId, { qty: dec(r.qty), costUsd: dec(r.costUsd) }])) }
 }
 
-async function savePortfolio(db: Db, agentId: string, ledger: Ledger, before: AgentPortfolio, after: AgentPortfolio, realized: Big) {
+async function savePortfolio(db: DbOrTx, agentId: string, ledger: Ledger, before: AgentPortfolio, after: AgentPortfolio, realized: Big) {
   await db.transaction(async (tx) => {
     await tx.update(ledgers).set({ cashUsd: toDecimalString(after.cashUsd), realizedPnlUsd: sql`${ledgers.realizedPnlUsd} + ${toDecimalString(realized)}` }).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, ledger)))
     for (const id of new Set([...Object.keys(before.positions), ...Object.keys(after.positions)])) {
@@ -108,6 +108,8 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
   if (!broker) return { error: 'Coinbase is not linked, or the link needs to be renewed.' }
 
   if (ledger === 'live') {
+    // First find out what became of orders sent earlier, so one unknown outcome does not block the agent for ever.
+    await reconcile(db, agent, broker, now, notDeciding)
     // An order the exchange accepted but has not reported on could still fill. Until it is settled the book is incomplete, so nothing new is sent.
     const [open] = await db.select({ id: orders.id }).from(orders).where(and(eq(orders.agentId, agent.id), eq(orders.ledger, 'live'), eq(orders.status, 'submitted'), notDeciding)).limit(1)
     if (open) return { error: 'An earlier order is still unsettled. No new orders until it is resolved.' }
@@ -202,6 +204,72 @@ async function markBook(db: Db, agent: Agent, book: Book, equity: Big, cash: Big
 
 const STATUS_OF: Record<PlaceOrderResult['status'], OrderStatus> = { filled: 'filled', partially_filled: 'partially_filled', submitted: 'submitted', cancelled: 'cancelled', failed: 'failed' }
 
+/**
+ * Book what the broker says became of an order that is `submitted`: any fill into the book, the order row, the audit entry.
+ *
+ * One transaction, and only while the row is still `submitted`. Sending and reconciling both book through
+ * here, and reconciling asks about the same order again on every run, so this is what keeps a fill from
+ * being booked twice: a crash cannot leave the book changed and the order still unsettled.
+ */
+async function record(db: Db, agent: Agent, ledger: Ledger, order: { id: string; productId: string; side: Side }, result: PlaceOrderResult, portfolio: AgentPortfolio): Promise<{ portfolio: AgentPortfolio; status: OrderStatus }> {
+  let next = portfolio
+  const patch: Partial<typeof orders.$inferInsert> = { status: STATUS_OF[result.status], ...(result.exchangeOrderId ? { exchangeOrderId: result.exchangeOrderId } : {}) }
+  await db.transaction(async (tx) => {
+    const fill = result.status === 'filled' || result.status === 'partially_filled' ? result.fill : null
+    if (fill) {
+      const applied = applyFill(portfolio, order.productId, order.side, fill)
+      next = applied.portfolio
+      await savePortfolio(tx, agent.id, ledger, portfolio, next, applied.realizedPnlUsd)
+      Object.assign(patch, { filledBaseSize: toDecimalString(fill.baseSize), filledQuoteUsd: toDecimalString(fill.quoteUsd), feeUsd: toDecimalString(fill.feeUsd), avgPrice: toDecimalString(fill.price), realizedPnlUsd: toDecimalString(applied.realizedPnlUsd), completedAt: new Date() })
+    } else if (result.status === 'cancelled' || result.status === 'failed') {
+      Object.assign(patch, { error: result.reason.slice(0, 300), completedAt: new Date() })
+    }
+    const [settled] = await tx.update(orders).set(patch).where(and(eq(orders.id, order.id), eq(orders.status, 'submitted'))).returning({ id: orders.id })
+    if (!settled) throw new Error('The order is no longer unsettled; nothing was booked.')
+    if (fill) await audit(tx, { userId: agent.userId, actor: 'agent', action: 'agent.order.filled', targetType: 'order', targetId: order.id, summary: `${ledger === 'paper' ? 'Paper ' : ''}${order.side === 'BUY' ? 'bought' : 'sold'} ${fill.baseSize.toFixed()} ${order.productId.split('-')[0]} for $${usd(fill.quoteUsd)}.` })
+  })
+  return { portfolio: next, status: STATUS_OF[result.status] }
+}
+
+/**
+ * How long after it was sent an order the exchange does not list is taken as never placed. Orders are
+ * immediate-or-cancel, so one that reached the exchange is listed within seconds; the rest is margin.
+ */
+const NEVER_PLACED_AFTER_MS = 10 * 60_000
+
+/**
+ * Settle the agent's live orders that were sent without their outcome being learned. The caller holds the agent's lease.
+ *
+ * Each one is looked up at the exchange and booked exactly as if the answer had come back when it was
+ * sent. An order still open there, or one the exchange could not be asked about, stays `submitted` and
+ * keeps blocking. Nothing is ever sent again: an order the exchange does not list is closed as never
+ * placed once it is old enough, and the next run plans afresh from the settled book.
+ */
+async function reconcile(db: Db, agent: Agent, broker: Broker, now: Date, notDeciding: ReturnType<typeof ne> | undefined): Promise<void> {
+  if (!broker.findOrder) return
+  const unsettled = await db.select().from(orders).where(and(eq(orders.agentId, agent.id), eq(orders.ledger, 'live'), eq(orders.status, 'submitted'), notDeciding)).orderBy(orders.createdAt)
+  for (const order of unsettled) {
+    try {
+      const found = await broker.findOrder({ clientOrderId: order.clientOrderId, exchangeOrderId: order.exchangeOrderId, productId: order.productId, side: order.side, createdAt: order.createdAt })
+      if (found.status !== 'not_found') {
+        await record(db, agent, 'live', order, found, await loadPortfolio(db, agent.id, 'live'))
+        continue
+      }
+      // An order the exchange gave an id to existed. And one sent moments ago may simply not be listed yet.
+      const sentAt = order.submittedAt ?? order.createdAt
+      if (order.exchangeOrderId || now.getTime() - sentAt.getTime() < NEVER_PLACED_AFTER_MS) continue
+      const [closed] = await db
+        .update(orders)
+        .set({ status: 'failed', error: 'Never placed: the exchange lists no order under this id.', completedAt: now })
+        .where(and(eq(orders.id, order.id), eq(orders.status, 'submitted')))
+        .returning({ id: orders.id })
+      if (closed) await audit(db, { userId: agent.userId, actor: 'agent', action: 'agent.order.never_placed', targetType: 'order', targetId: order.id, summary: `Closed an unsettled ${order.side} ${order.productId}: the exchange lists no such order, so it was never placed.` })
+    } catch {
+      // The exchange could not be asked, or its answer could not be booked. The order stays unsettled and keeps blocking.
+    }
+  }
+}
+
 /** Send an approved ticket and record the outcome. Returns the portfolio afterwards. */
 async function execute(db: Db, agent: Agent, ledger: Ledger, orderId: string, clientOrderId: string, decision: RiskDecision, broker: Broker, portfolio: AgentPortfolio): Promise<{ portfolio: AgentPortfolio; status: OrderStatus }> {
   const ticket = decision.ticket!
@@ -216,19 +284,7 @@ async function execute(db: Db, agent: Agent, ledger: Ledger, orderId: string, cl
     await db.update(orders).set({ error: err instanceof Error ? err.message.slice(0, 300) : 'Broker error', ...known }).where(eq(orders.id, orderId))
     return { portfolio, status: 'submitted' }
   }
-  let next = portfolio
-  const patch: Partial<typeof orders.$inferInsert> = { status: STATUS_OF[result.status], exchangeOrderId: result.exchangeOrderId ?? null }
-  if (result.status === 'filled' || result.status === 'partially_filled') {
-    const applied = applyFill(portfolio, ticket.productId, ticket.side, result.fill)
-    next = applied.portfolio
-    await savePortfolio(db, agent.id, ledger, portfolio, next, applied.realizedPnlUsd)
-    Object.assign(patch, { filledBaseSize: toDecimalString(result.fill.baseSize), filledQuoteUsd: toDecimalString(result.fill.quoteUsd), feeUsd: toDecimalString(result.fill.feeUsd), avgPrice: toDecimalString(result.fill.price), realizedPnlUsd: toDecimalString(applied.realizedPnlUsd), completedAt: new Date() })
-    await audit(db, { userId: agent.userId, actor: 'agent', action: 'agent.order.filled', targetType: 'order', targetId: orderId, summary: `${ledger === 'paper' ? 'Paper ' : ''}${ticket.side === 'BUY' ? 'bought' : 'sold'} ${result.fill.baseSize.toFixed()} ${ticket.productId.split('-')[0]} for $${usd(result.fill.quoteUsd)}.` })
-  } else if (result.status !== 'submitted') {
-    Object.assign(patch, { error: result.reason.slice(0, 300), completedAt: new Date() })
-  }
-  await db.update(orders).set(patch).where(eq(orders.id, orderId))
-  return { portfolio: next, status: STATUS_OF[result.status] }
+  return record(db, agent, ledger, { id: orderId, productId: ticket.productId, side: ticket.side }, result, portfolio)
 }
 
 export interface TickResult {

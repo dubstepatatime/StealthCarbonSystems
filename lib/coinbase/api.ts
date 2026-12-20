@@ -1,7 +1,7 @@
 /**
  * The authenticated Coinbase client and the live broker built on it.
  *
- * Deny by default: only the five requests listed in ROUTES can be made with a
+ * Deny by default: only the six requests listed in ROUTES can be made with a
  * user's token, the host is fixed, and bodies are built from validated,
  * typed values. Coinbase's trade scope also reaches futures and equities, so
  * "spot products from our allow-list only" is enforced here and in the risk
@@ -11,7 +11,7 @@ import 'server-only'
 import { z } from 'zod'
 import type { Db } from '@/lib/db/client'
 import { fetchProductSpecs, fetchSpotProducts, fetchTopOfBook } from '@/lib/markets/providers/coinbase'
-import { OrderOutcomeUnknownError, type Broker, type PlaceOrderRequest, type PlaceOrderResult } from '@/lib/trading/broker'
+import { OrderOutcomeUnknownError, type Broker, type OrderLookup, type PlaceOrderRequest, type PlaceOrderResult } from '@/lib/trading/broker'
 import { TRADABLE_PRODUCTS } from '@/lib/trading/limits'
 import { dec, tryDec, ZERO, type Big } from '@/lib/trading/money'
 import type { TopOfBook } from '@/lib/trading/types'
@@ -23,6 +23,11 @@ const ALLOWED_PRODUCTS: ReadonlySet<string> = new Set(TRADABLE_PRODUCTS)
 const ACCOUNTS_PAGE_SIZE = 250
 /** Hard bound on the accounts read: 5,000 accounts. Beyond it the read fails rather than report partial balances. */
 const MAX_ACCOUNT_PAGES = 20
+const ORDERS_PAGE_SIZE = 100
+/** Hard bound on the orders read: 2,000 orders. Beyond it the read fails rather than report "not listed" from a partial list. */
+const MAX_ORDER_PAGES = 20
+/** Our clock and Coinbase's need not agree, so an order is looked for from a little before we recorded it. */
+const ORDER_SEARCH_MARGIN_MS = 5 * 60_000
 
 type Route = { method: 'GET' | 'POST'; path: string }
 const ROUTES = {
@@ -36,6 +41,14 @@ const ROUTES = {
   order: (id: string): Route => {
     if (!ID_RE.test(id)) throw new Error('Bad order id')
     return { method: 'GET', path: `/api/v3/brokerage/orders/historical/${encodeURIComponent(id)}` }
+  },
+  /** Read-only: one product's orders created at or after `since`, a page at a time. */
+  ordersSince: (productId: string, since: Date, cursor?: string): Route => {
+    if (!ALLOWED_PRODUCTS.has(productId)) throw new Error('Product is not on the allow-list.')
+    if (Number.isNaN(since.getTime())) throw new Error('Bad orders start date')
+    if (cursor !== undefined && (cursor.length < 1 || cursor.length > 512)) throw new Error('Bad orders cursor')
+    const query = `product_ids=${encodeURIComponent(productId)}&start_date=${encodeURIComponent(since.toISOString())}&limit=${ORDERS_PAGE_SIZE}`
+    return { method: 'GET', path: `/api/v3/brokerage/orders/historical/batch?${query}${cursor === undefined ? '' : `&cursor=${encodeURIComponent(cursor)}`}` }
   },
 }
 
@@ -88,9 +101,13 @@ const createSchema = z
     error_response: z.object({ error: z.string().nullish(), message: z.string().nullish(), new_order_failure_reason: z.string().nullish() }).passthrough().nullish(),
   })
   .passthrough()
-const orderSchema = z.object({
-  order: z.object({ order_id: z.string(), status: z.string(), filled_size: z.string().nullish(), filled_value: z.string().nullish(), average_filled_price: z.string().nullish(), total_fees: z.string().nullish() }).passthrough(),
-})
+const orderFields = z
+  .object({ order_id: z.string(), status: z.string(), filled_size: z.string().nullish(), filled_value: z.string().nullish(), average_filled_price: z.string().nullish(), total_fees: z.string().nullish(), client_order_id: z.string().nullish(), product_id: z.string().nullish(), side: z.string().nullish() })
+  .passthrough()
+type ExchangeOrder = z.infer<typeof orderFields>
+const orderSchema = z.object({ order: orderFields })
+/** `has_next` is required: a page that does not say whether more follow cannot support "this order is not listed". */
+const ordersSchema = z.object({ orders: z.array(orderFields), has_next: z.boolean(), cursor: z.string().nullish() })
 
 export interface Balances {
   usd: Big
@@ -223,7 +240,39 @@ export async function createCoinbaseBroker(db: Db, userId: string): Promise<Brok
       }
       return { status: 'submitted', exchangeOrderId: ok.order_id }
     },
+    /** Read-only. By the exchange's id when we have it, otherwise by searching the product's orders for our client order id. */
+    findOrder: (lookup: OrderLookup) =>
+      withToken(async (token) => {
+        if (lookup.exchangeOrderId) return readOrder(token, lookup.exchangeOrderId)
+        const match = await findByClientOrderId(token, lookup)
+        return match ? outcomeOf(match) : { status: 'not_found' as const }
+      }),
   }
+}
+
+/**
+ * The order Coinbase created for one of our client order ids, or null when it lists none.
+ *
+ * Coinbase has no lookup by client order id, but List Orders returns each order's `client_order_id` and
+ * filters by product and creation time. Every page is read before the answer is "none": a partial list
+ * would turn an order that exists into one that was never placed.
+ */
+async function findByClientOrderId(token: string, lookup: OrderLookup): Promise<ExchangeOrder | null> {
+  const since = new Date(lookup.createdAt.getTime() - ORDER_SEARCH_MARGIN_MS)
+  let cursor: string | undefined
+  for (let page = 0; page < MAX_ORDER_PAGES; page++) {
+    const res = await call(token, ROUTES.ordersSince(lookup.productId, since, cursor), ordersSchema)
+    const match = res.orders.find((o) => o.client_order_id === lookup.clientOrderId)
+    if (match) {
+      // Client order ids are ours and unique, so anything else under this one is not an order we can book.
+      if ((match.product_id && match.product_id !== lookup.productId) || (match.side && match.side !== lookup.side)) throw new Error('Exchange lists a different order under this client order id')
+      return match
+    }
+    if (!res.has_next) return null
+    if (!res.cursor) throw new Error('Coinbase reported more orders but gave no cursor')
+    cursor = res.cursor
+  }
+  throw new Error(`Coinbase lists more than ${MAX_ORDER_PAGES * ORDERS_PAGE_SIZE} orders since this one was sent; it was not looked up`)
 }
 
 const positive = (value: string | null | undefined): Big | null => {
@@ -233,7 +282,11 @@ const positive = (value: string | null | undefined): Big | null => {
 
 /** Read an order's outcome. Used right after placing and again when reconciling. */
 export async function readOrder(token: string, orderId: string): Promise<PlaceOrderResult> {
-  const { order } = await call(token, ROUTES.order(orderId), orderSchema)
+  return outcomeOf((await call(token, ROUTES.order(orderId), orderSchema)).order)
+}
+
+/** What an order as Coinbase reports it means for our book. Anything not finished, or not priceable, is still `submitted`. */
+function outcomeOf(order: ExchangeOrder): PlaceOrderResult {
   const baseSize = tryDec(order.filled_size ?? '') ?? ZERO
   const feeUsd = tryDec(order.total_fees ?? '') ?? ZERO
   const done = ['FILLED', 'CANCELLED', 'EXPIRED', 'FAILED'].includes(order.status)

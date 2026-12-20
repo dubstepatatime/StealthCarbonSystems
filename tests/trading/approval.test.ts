@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Db } from '@/lib/db/client'
 import { agents, coinbaseConnections, ledgers, orders, positions, subscriptions, user } from '@/lib/db/schema'
-import { OrderOutcomeUnknownError, simulateFill, type Broker } from '@/lib/trading/broker'
+import { OrderOutcomeUnknownError, simulateFill, type Broker, type FindOrderResult } from '@/lib/trading/broker'
 import type { DeskReport } from '@/lib/trading/desk'
 import { dec } from '@/lib/trading/money'
 import type { AgentMode } from '@/lib/trading/types'
@@ -16,6 +16,9 @@ const sent: string[] = []
 let timeout = false
 /** When set, the exchange call fails with exactly this error. */
 let thrown: Error | null = null
+/** What the exchange says became of earlier orders, by client order id, and every order it was asked about. */
+let known: Record<string, FindOrderResult> = {}
+const asked: string[] = []
 const coinbase: Broker = {
   ledger: 'live',
   getProducts: async () => ({ 'BTC-USD': BTC, 'ETH-USD': ETH }),
@@ -28,6 +31,10 @@ const coinbase: Broker = {
     if (timeout) throw new Error('Request timed out')
     const fill = simulateFill(ticket, book()[ticket.productId as 'BTC-USD'], dec('0.012'))
     return fill ? { status: 'filled', exchangeOrderId: `cb-${clientOrderId}`, fill } : { status: 'cancelled', exchangeOrderId: null, reason: 'no price' }
+  },
+  findOrder: async ({ clientOrderId }) => {
+    asked.push(clientOrderId)
+    return known[clientOrderId] ?? { status: 'not_found' }
   },
 }
 vi.mock('@/lib/coinbase/api', () => ({ createCoinbaseBroker: async () => coinbase }))
@@ -52,6 +59,8 @@ beforeAll(async () => {
 })
 beforeEach(() => {
   sent.length = 0
+  asked.length = 0
+  known = {}
   timeout = false
   thrown = null
 })
@@ -114,6 +123,18 @@ describe('approval mode', () => {
     expect(await decideOrder(db, userId, proposal.id, true)).toMatch(/earlier order is still unsettled/)
     expect(sent).toHaveLength(0)
     expect((await orderRow(proposal.id)).status).toBe('failed')
+  })
+
+  it('settles an earlier unsettled order first, then sends the approved one, without asking the exchange about the proposal itself', async () => {
+    const { userId, agentId } = await liveAgent('u_settle_then_approve', 'approval')
+    const proposal = await propose(agentId, { 'BTC-USD': 1 })
+    const [stuck] = await db.insert(orders).values({ agentId, userId, ledger: 'live', clientOrderId: 'stuck-2', exchangeOrderId: 'cb-stuck-2', productId: 'ETH-USD', side: 'BUY', status: 'submitted', notionalUsd: '50', reason: 'test', riskChecks: [] }).returning()
+    known['stuck-2'] = { status: 'cancelled', exchangeOrderId: 'cb-stuck-2', reason: 'No price inside the collar.' }
+
+    expect(await decideOrder(db, userId, proposal.id, true)).toBe('Order filled.')
+    expect(asked).toEqual(['stuck-2'])
+    expect(await orderRow(stuck!.id)).toMatchObject({ status: 'cancelled', error: 'No price inside the collar.' })
+    expect(sent).toEqual([proposal.clientOrderId])
   })
 
   it('approves a full exit of a position worth less than the minimum for a partial sell', async () => {

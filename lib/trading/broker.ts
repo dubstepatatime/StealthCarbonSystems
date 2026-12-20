@@ -4,7 +4,7 @@
  * is handed, never by a flag inside the order.
  */
 import { bpsOf, dec, maxBig, minBig, type Big } from './money'
-import type { Fill, Ledger, OrderTicket, ProductSpec, TopOfBook } from './types'
+import type { Fill, Ledger, OrderTicket, ProductSpec, Side, TopOfBook } from './types'
 
 export interface PlaceOrderRequest {
   /** Idempotency key. The same key must never create two orders. */
@@ -43,6 +43,20 @@ export class OrderOutcomeUnknownError extends Error {
   }
 }
 
+/** An order sent earlier whose outcome was never learned. */
+export interface OrderLookup {
+  clientOrderId: string
+  /** The exchange's id for it, when that was learned. Without it the order has to be found by its client order id. */
+  exchangeOrderId: string | null
+  productId: string
+  side: Side
+  /** When our record of the order was created. The order cannot exist at the exchange from before then. */
+  createdAt: Date
+}
+
+/** `not_found`: the exchange lists no order under that client order id. Whether that means "never placed" is the caller's call. */
+export type FindOrderResult = PlaceOrderResult | { status: 'not_found' }
+
 export interface Broker {
   readonly ledger: Ledger
   getProducts(productIds: string[]): Promise<Record<string, ProductSpec>>
@@ -51,6 +65,11 @@ export interface Broker {
   getFeeRate(): Promise<Big>
   /** Resolves with what is known. Rejects only when the outcome is unknown; see OrderOutcomeUnknownError. */
   placeOrder(request: PlaceOrderRequest): Promise<PlaceOrderResult>
+  /**
+   * Live only: ask the exchange what became of an order sent earlier. Read-only: it never sends, resends
+   * or cancels anything. Rejects when the exchange could not be asked, which says nothing about the order.
+   */
+  findOrder?(lookup: OrderLookup): Promise<FindOrderResult>
   /** Live only: balances the exchange reports as available. */
   getAvailable?(productIds: string[]): Promise<{ usd: Big; base: Record<string, Big | undefined> }>
 }
