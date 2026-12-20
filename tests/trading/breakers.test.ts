@@ -1,5 +1,6 @@
 import { and, eq } from 'drizzle-orm'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { PLANS } from '@/lib/billing/plans'
 import type { Db } from '@/lib/db/client'
 import { agents, auditEvents, equitySnapshots, ledgers, orders, positions } from '@/lib/db/schema'
 import { simulateFill, type Broker } from '@/lib/trading/broker'
@@ -56,7 +57,7 @@ const agentRow = async (agentId: string) => (await db.select().from(agents).wher
 const bookRow = async (agentId: string, ledger: Ledger = 'paper') => (await db.select().from(ledgers).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, ledger))))[0]!
 const actions = async (userId: string) => (await db.select().from(auditEvents).where(eq(auditEvents.userId, userId))).map((e) => e.action)
 const drawdown = (b: { peakEquityUsd: string }, equity: string) => dec(b.peakEquityUsd).minus(equity).div(b.peakEquityUsd).round(12).toFixed()
-const settings = (capital: string, mode: AgentMode = 'paper') => ({ policy: defaultPolicy('conservative', capital), riskProfile: 'conservative' as const, mode, cadenceMinutes: 1440, riskAcknowledgedAt: null, riskDisclosureVersion: null })
+const settings = (capital: string, mode: AgentMode = 'paper', plan = PLANS.desk) => ({ plan, riskProfile: 'conservative' as const, capitalUsd: capital, mode, riskAcknowledgedAt: null, riskDisclosureVersion: null })
 
 describe('daily loss limit across a day roll', () => {
   it('halts on the first run of the day when the book has lost more than the limit since the last run', async () => {
@@ -189,5 +190,45 @@ describe('changing capital', () => {
     await releaseLease(db, agentId)
     expect(await saveAgentSettings(db, userId, agentId, settings('500'))).toBe('saved')
     expect((await agentRow(agentId)).leaseUntil).toBeNull()
+  })
+})
+
+describe('a plan downgraded below the capital', () => {
+  /**
+   * An automatic agent with $10,000 of capital, set while on Desk, whose owner is now on Pilot (live limit $2,500).
+   * The live book holds `liveCash` and BTC bought with the rest; the paper book is all cash.
+   */
+  async function downgraded(name: string, liveCash: string) {
+    const { userId, agentId } = await agentWith(name, 'active', { cash: '10000', peak: '10000', dayStart: '10000', day: today() })
+    await db.update(agents).set({ mode: 'auto', policy: defaultPolicy('conservative', 10_000) }).where(eq(agents.id, agentId))
+    await db.insert(ledgers).values({ agentId, ledger: 'live', cashUsd: liveCash, peakEquityUsd: '10000', dayStartEquityUsd: '10000', dayStartDate: today() })
+    await db.insert(positions).values({ agentId, ledger: 'live', productId: 'BTC-USD', qty: '0.1', costUsd: dec(10_000).minus(liveCash).toFixed() })
+    return { userId, agentId }
+  }
+
+  it('lets the owner switch to paper and keep the capital, though it is above the live limit', async () => {
+    const { userId, agentId } = await downgraded('u_down_paper', '2000')
+    // Kept live, $10,000 is more than Pilot allows.
+    expect(await saveAgentSettings(db, userId, agentId, settings('10000', 'auto', PLANS.pilot))).toBe('capital')
+    expect(await agentRow(agentId)).toMatchObject({ mode: 'auto', policy: { capitalUsd: '10000' } })
+
+    expect(await saveAgentSettings(db, userId, agentId, settings('10000', 'paper', PLANS.pilot))).toBe('saved')
+    expect(await agentRow(agentId)).toMatchObject({ mode: 'paper', policy: { capitalUsd: '10000' } })
+    // The capital did not change, so neither book moved.
+    expect(dec((await bookRow(agentId, 'live')).cashUsd).eq(2000)).toBe(true)
+    expect(dec((await bookRow(agentId, 'paper')).cashUsd).eq(10000)).toBe(true)
+  })
+
+  it('lets the owner lower capital to the live limit once the live book has the cash for it', async () => {
+    // $8,000 of the $10,000 is still invested: the live book cannot give $7,500 back.
+    const invested = await downgraded('u_down_invested', '2000')
+    expect(await saveAgentSettings(db, invested.userId, invested.agentId, settings('2500', 'auto', PLANS.pilot))).toBe('capital-in-use')
+    expect((await agentRow(invested.agentId)).policy.capitalUsd).toBe('10000')
+
+    // With $8,000 in cash it can.
+    const sold = await downgraded('u_down_sold', '8000')
+    expect(await saveAgentSettings(db, sold.userId, sold.agentId, settings('2500', 'auto', PLANS.pilot))).toBe('saved')
+    expect(await agentRow(sold.agentId)).toMatchObject({ mode: 'auto', policy: { capitalUsd: '2500' } })
+    expect(dec((await bookRow(sold.agentId, 'live')).cashUsd).eq(500)).toBe(true)
   })
 })

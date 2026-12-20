@@ -24,7 +24,7 @@ import { ipHash } from '@/lib/security/request'
 import { saveAgentSettings, setAgentStatus } from '@/lib/trading/controls'
 import { getDeskReport } from '@/lib/trading/desk'
 import { acquireLease, decideOrder, ensureAgent, releaseLease, runAgentTick } from '@/lib/trading/engine'
-import { defaultPolicy, parseRiskPolicy, PolicyError, RISK_PROFILES } from '@/lib/trading/limits'
+import { RISK_PROFILES } from '@/lib/trading/limits'
 import { decisionMessage, runMessageCode } from '@/lib/trading/reporting'
 
 const RISK_DISCLOSURE_VERSION = '2026-11'
@@ -66,13 +66,6 @@ export async function saveSettings(formData: FormData) {
   const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.userId, user.id))
   const plan = effectivePlan(sub)
 
-  let policy
-  try {
-    policy = parseRiskPolicy(defaultPolicy(input.profile as (typeof RISK_PROFILES)[number], input.capital), plan.maxCapitalUsd)
-  } catch (err) {
-    done(err instanceof PolicyError && err.field === 'capitalUsd' ? 'capital' : 'invalid')
-  }
-
   const acknowledgedAt = agent.riskAcknowledgedAt ?? (input.acknowledge ? new Date() : null)
   if (input.mode !== 'paper') {
     // Going live changes what the agent can do with real money: require a recent sign-in and every prerequisite.
@@ -84,9 +77,10 @@ export async function saveSettings(formData: FormData) {
     if (!acknowledgedAt) done('need-ack')
   }
 
-  // The books, the policy and the audit event change together, under the agent's execution lock.
+  // The policy is checked against the capital limit for the plan and the mode saved, then the books, the
+  // policy and the audit event change together, under the agent's execution lock.
   const profile = input.profile as (typeof RISK_PROFILES)[number]
-  done(await saveAgentSettings(db, user.id, agent.id, { policy: policy!, riskProfile: profile, mode: input.mode, cadenceMinutes: plan.minCadenceMinutes, riskAcknowledgedAt: acknowledgedAt, riskDisclosureVersion: acknowledgedAt ? RISK_DISCLOSURE_VERSION : null, ipHash: ip }))
+  done(await saveAgentSettings(db, user.id, agent.id, { plan, riskProfile: profile, capitalUsd: input.capital, mode: input.mode, riskAcknowledgedAt: acknowledgedAt, riskDisclosureVersion: acknowledgedAt ? RISK_DISCLOSURE_VERSION : null, ipHash: ip }))
 }
 
 export async function runNow() {

@@ -7,10 +7,12 @@
  */
 import 'server-only'
 import { and, desc, eq } from 'drizzle-orm'
+import type { Plan } from '@/lib/billing/plans'
 import type { Db } from '@/lib/db/client'
 import { agents, equitySnapshots, ledgers } from '@/lib/db/schema'
 import { audit } from '@/lib/security/audit'
 import { acquireLease, releaseLease } from './engine'
+import { defaultPolicy, parseRiskPolicy, PolicyError } from './limits'
 import { dec, maxBig, toDecimalString, ZERO, type Big } from './money'
 import type { AgentMode, Ledger, RiskPolicy, RiskProfile } from './types'
 
@@ -39,17 +41,26 @@ export async function setAgentStatus(db: Db, input: { userId: string; agentId: s
 }
 
 export interface SettingsChange {
-  policy: RiskPolicy
+  /** The owner's plan as it is now. Its capital limit applies to the live modes; paper mode has the free plan's. */
+  plan: Pick<Plan, 'maxCapitalUsd'>
   riskProfile: RiskProfile
+  /** The capital the owner asked for, a plain decimal. The policy is the profile's defaults at this capital. */
+  capitalUsd: string
   mode: AgentMode
-  cadenceMinutes: number
   riskAcknowledgedAt: Date | null
   riskDisclosureVersion: string | null
   ipHash?: string | null
 }
 
+/** `capital`: outside the limit for the plan and the mode saved. `invalid`: any other policy error. */
+export type SettingsOutcome = 'saved' | 'busy' | 'capital-in-use' | 'capital' | 'invalid'
+
 /**
  * Save the agent's settings. A change of capital is added to or taken from the cash of every book.
+ *
+ * The capital limit depends on the mode being saved (see `capitalLimitUsd`), so an owner whose capital is
+ * above a downgraded plan's live limit can still switch to paper, or lower capital, instead of having every
+ * save refused.
  *
  * Only the active book, the one the saved mode trades, can refuse it: capital cannot take out more
  * cash than that book holds. The other book takes what it can and stops at zero cash, so positions
@@ -60,7 +71,13 @@ export interface SettingsChange {
  * the new equity is recorded so the next day does not open at a figure from before the change.
  * There are no prices here: the equity is the last one recorded for the book, or its cash if it has never run.
  */
-export async function saveAgentSettings(db: Db, userId: string, agentId: string, change: SettingsChange, now = new Date()): Promise<'saved' | 'busy' | 'capital-in-use'> {
+export async function saveAgentSettings(db: Db, userId: string, agentId: string, change: SettingsChange, now = new Date()): Promise<SettingsOutcome> {
+  let policy: RiskPolicy
+  try {
+    policy = parseRiskPolicy(defaultPolicy(change.riskProfile, change.capitalUsd), change.plan, change.mode)
+  } catch (err) {
+    return err instanceof PolicyError && err.field === 'capitalUsd' ? 'capital' : 'invalid'
+  }
   // Hold the agent's execution lock so no run or approval moves the book while capital changes,
   // and commit the books, the policy and the audit event together or not at all.
   if (!(await acquireLease(db, agentId))) return 'busy'
@@ -69,7 +86,7 @@ export async function saveAgentSettings(db: Db, userId: string, agentId: string,
       const mine = and(eq(agents.id, agentId), eq(agents.userId, userId))
       const [current] = await tx.select().from(agents).where(mine)
       if (!current) return 'busy'
-      const delta = dec(change.policy.capitalUsd).minus(current.policy.capitalUsd)
+      const delta = dec(policy.capitalUsd).minus(current.policy.capitalUsd)
       if (!delta.eq(0)) {
         const books = await tx.select().from(ledgers).where(eq(ledgers.agentId, agentId))
         const active = ledgerOf(change.mode)
@@ -97,9 +114,9 @@ export async function saveAgentSettings(db: Db, userId: string, agentId: string,
       }
       await tx
         .update(agents)
-        .set({ policy: change.policy, riskProfile: change.riskProfile, mode: change.mode, cadenceMinutes: change.cadenceMinutes, riskAcknowledgedAt: change.riskAcknowledgedAt, riskDisclosureVersion: change.riskDisclosureVersion })
+        .set({ policy, riskProfile: change.riskProfile, mode: change.mode, riskAcknowledgedAt: change.riskAcknowledgedAt, riskDisclosureVersion: change.riskDisclosureVersion })
         .where(mine)
-      await audit(tx, { userId, actor: 'user', action: 'agent.settings.changed', summary: `Settings saved: ${change.mode} mode, ${change.riskProfile} profile, $${change.policy.capitalUsd} capital.`, metadata: { mode: change.mode, profile: change.riskProfile, capitalUsd: change.policy.capitalUsd }, ipHash: change.ipHash })
+      await audit(tx, { userId, actor: 'user', action: 'agent.settings.changed', summary: `Settings saved: ${change.mode} mode, ${change.riskProfile} profile, $${policy.capitalUsd} capital.`, metadata: { mode: change.mode, profile: change.riskProfile, capitalUsd: policy.capitalUsd }, ipHash: change.ipHash })
       return 'saved' as const
     })
   } finally {

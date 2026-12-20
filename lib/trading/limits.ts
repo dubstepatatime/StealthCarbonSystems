@@ -5,8 +5,9 @@
  * the server, so no request, model output or database row can loosen them.
  */
 import { z } from 'zod'
+import { PLANS, type Plan } from '@/lib/billing/plans'
 import { dec, minBig, toDecimalString, tryDec } from './money'
-import type { RiskPolicy, RiskProfile } from './types'
+import type { AgentMode, RiskPolicy, RiskProfile } from './types'
 
 /**
  * Spot products the agent may trade. USD-quoted, deep books, no leverage.
@@ -97,11 +98,21 @@ export class PolicyError extends Error {
 }
 
 /**
- * Validate a policy and bind it to the plan's capital ceiling. Out-of-range
- * values are rejected, never silently widened; the two USD caps that depend on
- * capital are tightened to it.
+ * The most capital the agent may use in a mode. A plan's capital limit is a limit on live trading:
+ * in paper mode everyone has the free plan's limit, so a paid plan never allows less paper capital than
+ * no plan, and an agent above its live limit after a downgrade can still be saved in paper mode.
+ * Never above the platform ceiling.
  */
-export function parseRiskPolicy(input: unknown, planMaxCapitalUsd: number): RiskPolicy {
+export function capitalLimitUsd(plan: Pick<Plan, 'maxCapitalUsd'>, mode: AgentMode): number {
+  return Math.min(mode === 'paper' ? PLANS.free.maxCapitalUsd : plan.maxCapitalUsd, PLATFORM_LIMITS.maxCapitalUsd)
+}
+
+/**
+ * Validate a policy and bind it to the capital limit for the plan and the mode
+ * (see `capitalLimitUsd`). Out-of-range values are rejected, never silently
+ * widened; the two USD caps that depend on capital are tightened to it.
+ */
+export function parseRiskPolicy(input: unknown, plan: Pick<Plan, 'maxCapitalUsd'>, mode: AgentMode): RiskPolicy {
   const parsed = riskPolicySchema.safeParse(input)
   if (!parsed.success) {
     const issue = parsed.error.issues[0]
@@ -109,12 +120,12 @@ export function parseRiskPolicy(input: unknown, planMaxCapitalUsd: number): Risk
   }
   const p = parsed.data
   const capital = dec(p.capitalUsd)
-  const capitalCeiling = Math.min(planMaxCapitalUsd, PLATFORM_LIMITS.maxCapitalUsd)
+  const capitalCeiling = capitalLimitUsd(plan, mode)
   if (capital.lt(PLATFORM_LIMITS.minCapitalUsd)) {
     throw new PolicyError(`Capital must be at least $${PLATFORM_LIMITS.minCapitalUsd}`, 'capitalUsd')
   }
   if (capital.gt(capitalCeiling)) {
-    throw new PolicyError(`Capital is limited to $${capitalCeiling.toLocaleString('en-US')} on your plan`, 'capitalUsd')
+    throw new PolicyError(`Capital is limited to $${capitalCeiling.toLocaleString('en-US')} ${mode === 'paper' ? 'in paper mode' : 'for live trading on your plan'}`, 'capitalUsd')
   }
   const minOrder = dec(p.minOrderUsd)
   if (minOrder.lt(PLATFORM_LIMITS.minOrderUsdFloor)) {

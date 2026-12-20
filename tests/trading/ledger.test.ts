@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { PLANS } from '@/lib/billing/plans'
 import { PAPER_TAKER_FEE_BPS, simulateFill } from '@/lib/trading/broker'
 import { defaultPolicy, parseRiskPolicy, PLATFORM_LIMITS, RISK_PROFILES, PolicyError } from '@/lib/trading/limits'
 import { bpsOf, dec } from '@/lib/trading/money'
@@ -57,7 +58,7 @@ describe('risk policy', () => {
   it('builds a valid default for every profile', () => {
     for (const profile of RISK_PROFILES) for (const capital of [50, 500, 10_000, 100_000]) {
       const p = defaultPolicy(profile, capital)
-      expect(() => parseRiskPolicy(p, 100_000), `${profile} ${capital}`).not.toThrow()
+      expect(() => parseRiskPolicy(p, PLANS.free, 'paper'), `${profile} ${capital}`).not.toThrow()
     }
   })
 
@@ -78,11 +79,32 @@ describe('risk policy', () => {
       ['non-decimal', { capitalUsd: '1e9' }],
       ['negative', { capitalUsd: '-100' }],
     ]
-    for (const [name, over] of bad) expect(() => parseRiskPolicy({ ...base, ...over }, name === 'order above ceiling' ? 100_000 : 2_500), name).toThrow(PolicyError)
+    // Live on Pilot, so the capital limit is $2,500; the order ceiling is checked at the $100,000 paper limit.
+    for (const [name, over] of bad) expect(() => (name === 'order above ceiling' ? parseRiskPolicy({ ...base, ...over }, PLANS.free, 'paper') : parseRiskPolicy({ ...base, ...over }, PLANS.pilot, 'auto')), name).toThrow(PolicyError)
   })
 
   it('ties the largest order to capital', () => {
-    const p = parseRiskPolicy({ ...defaultPolicy('balanced', 200), maxOrderUsd: '5000' }, 2_500)
+    const p = parseRiskPolicy({ ...defaultPolicy('balanced', 200), maxOrderUsd: '5000' }, PLANS.pilot, 'auto')
     expect(p.maxOrderUsd).toBe('200')
+  })
+
+  it("applies the plan's capital limit to live modes only: paper has the free plan's limit", () => {
+    const tenThousand = defaultPolicy('conservative', 10_000)
+    // Pilot allows $2,500 live, but a Pilot subscriber may paper trade what a free user may.
+    expect(parseRiskPolicy(tenThousand, PLANS.pilot, 'paper').capitalUsd).toBe('10000')
+    for (const mode of ['approval', 'auto'] as const) {
+      const refused = (() => {
+        try {
+          parseRiskPolicy(tenThousand, PLANS.pilot, mode)
+        } catch (err) {
+          return err
+        }
+      })()
+      expect(refused, mode).toBeInstanceOf(PolicyError)
+      expect((refused as PolicyError).field, mode).toBe('capitalUsd')
+    }
+    expect(parseRiskPolicy(defaultPolicy('conservative', 2_500), PLANS.pilot, 'auto').capitalUsd).toBe('2500')
+    // Paper is still bounded: the free plan's limit, which is the platform ceiling.
+    expect(() => parseRiskPolicy(defaultPolicy('conservative', 100_001), PLANS.desk, 'paper')).toThrow(PolicyError)
   })
 })

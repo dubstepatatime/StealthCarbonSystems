@@ -5,13 +5,14 @@ import { requireUser } from '@/lib/auth/session'
 import { effectivePlan, PLANS } from '@/lib/billing/plans'
 import { getConnectionView } from '@/lib/coinbase/connection'
 import { getDb } from '@/lib/db/client'
-import { auditEvents, orders, subscriptions } from '@/lib/db/schema'
+import { auditEvents, ledgers, orders, subscriptions } from '@/lib/db/schema'
 import { env } from '@/lib/env'
 import { CARET, direction, formatDateTime, formatPrice, formatUsd } from '@/lib/format'
 import { getMarketSnapshot } from '@/lib/markets/service'
 import { getDeskReport } from '@/lib/trading/desk'
+import { deskBook, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
 import { ensureAgent, loadPortfolio, platformHalted, type DecisionCode } from '@/lib/trading/engine'
-import { RISK_PROFILES } from '@/lib/trading/limits'
+import { capitalLimitUsd, RISK_PROFILES } from '@/lib/trading/limits'
 import { lastRunLine, latestRun, orderReason, ownOrder, waitingProposals, type RunMessageCode } from '@/lib/trading/reporting'
 import { HALT_MESSAGES } from '@/lib/trading/risk'
 import type { HaltReason } from '@/lib/trading/types'
@@ -77,11 +78,13 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
   const pending = await waitingProposals(db, user.id, agent.id)
   // A decision names its order so the reason stored on it can be shown. The id only selects one of this user's own rows; nothing from the query string is displayed.
   const decidedId = z.string().uuid().safeParse(params.order)
-  const [[sub], link, halted, portfolio, snapshot, desk, recent, activity, lastRun, decided] = await Promise.all([
+  const [[sub], link, halted, portfolio, [opened], snapshot, desk, recent, activity, lastRun, decided] = await Promise.all([
     db.select().from(subscriptions).where(eq(subscriptions.userId, user.id)),
     getConnectionView(db, user.id),
     platformHalted(db),
     loadPortfolio(db, agent.id, ledger),
+    // A live book has no row until its first run; the desk then shows the capital it will open with.
+    db.select({ ledger: ledgers.ledger }).from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, ledger))),
     getMarketSnapshot().catch(() => null),
     getDeskReport(db).catch(() => null),
     db.select().from(orders).where(and(eq(orders.userId, user.id), eq(orders.agentId, agent.id))).orderBy(desc(orders.createdAt)).limit(12),
@@ -92,8 +95,8 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
   const decidedWhy = decided && message?.[1] === 'error' && params.msg?.startsWith('decide-') ? orderReason(decided) : null
   const plan = effectivePlan(sub)
   const prices = new Map([...(snapshot?.segments.crypto ?? []), ...(snapshot?.segments.metals ?? [])].map((q) => [q.symbol, q.price]))
-  const held = Object.entries(portfolio.positions).map(([id, p]) => ({ id, qty: p.qty.toFixed(), cost: Number(p.costUsd.toFixed(2)), value: prices.get(id) != null ? Number(p.qty.toFixed()) * prices.get(id)! : null }))
-  const equity = Number(portfolio.cashUsd.toFixed(2)) + held.reduce((sum, h) => sum + (h.value ?? 0), 0)
+  const book = deskBook({ opened: Boolean(opened), portfolio, capitalUsd: agent.policy.capitalUsd, prices })
+  const notice = planNotice(agent, sub)
   const liveReady = plan.liveTrading && link.canTrade && user.twoFactorEnabled
 
   return (
@@ -101,13 +104,15 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
       <div className="sc-hero">
         <div className="sc-wrap">
           <p className="sc-eyebrow">Your desk</p>
-          <p className="sc-fig sc-fig--lg">{formatUsd(equity)}</p>
+          <p className="sc-fig sc-fig--lg">{book.headline.figure}{book.headline.label && <span className="sc-fig__label"> {book.headline.label}</span>}</p>
+          {book.headline.note && <p className="sc-hero__note">{book.headline.note}</p>}
           <div className="sc-inline">
             <Tag color={agent.mode === 'paper' ? 'cool-gray' : agent.mode === 'approval' ? 'blue' : 'high-contrast'}>{agent.mode === 'paper' ? 'paper' : agent.mode === 'approval' ? 'approve each trade' : 'automatic'}</Tag>
             <Tag color={agent.status === 'active' ? 'green' : agent.status === 'halted' ? 'red' : 'cool-gray'}>{agent.status}</Tag>
             {halted && <Tag color="red">platform trading stopped</Tag>}
           </div>
           {agent.status === 'halted' && <p className="sc-note sc-note--error">{HALT_MESSAGES[agent.haltReason as HaltReason] ?? 'The agent is halted.'}</p>}
+          {notice && <p className="sc-note sc-note--warning">{notice}</p>}
           {message && <p className={`sc-note sc-note--${message[1]}`} role="status">{message[0]}{decidedWhy ? ` ${decidedWhy}` : ''}</p>}
           {lastRun && <p className="sc-hero__run">{lastRunLine(lastRun)}</p>}
           <div className="sc-actions">
@@ -176,13 +181,13 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
               <p className="sc-tile__desc">Only what the agent itself bought. It never sells anything else in your account.</p>
             </div>
             <div>
-              <div className="sc-row"><span className="sc-row__name">Cash</span><span className="sc-fig">{formatUsd(portfolio.cashUsd.toFixed(2))}</span></div>
-              {held.map((h) => {
-                const dir = direction(h.value == null ? null : h.value - h.cost)
+              <div className="sc-row"><span className="sc-row__name">Cash</span><span className="sc-fig">{formatUsd(book.cashUsd)}</span></div>
+              {book.holdings.map((h) => {
+                const dir = direction(h.valueUsd == null ? null : h.valueUsd - h.costUsd)
                 return (
                   <div key={h.id} className="sc-row">
                     <span><span className="sc-row__name">{h.id}</span><span className="sc-row__symbol">{h.qty}</span></span>
-                    <span className={`sc-fig sc-${dir}`}><span aria-hidden="true">{CARET[dir]} </span>{h.value == null ? '—' : formatUsd(h.value)}</span>
+                    <span className={`sc-fig sc-${dir}`}><span aria-hidden="true">{CARET[dir]} </span>{h.valueUsd == null ? '—' : formatUsd(h.valueUsd)}</span>
                   </div>
                 )
               })}
@@ -197,7 +202,7 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
             <h2 className="sc-tile__title">Agent settings</h2>
             <form action={saveSettings} className="sc-form">
               <div className="sc-field">
-                <label htmlFor="capital">Capital the agent may use (USD, up to {formatUsd(plan.maxCapitalUsd)})</label>
+                <label htmlFor="capital">Capital the agent may use (USD, up to {formatUsd(capitalLimitUsd(plan, 'paper'))} on paper{plan.liveTrading ? `, ${formatUsd(capitalLimitUsd(plan, 'auto'))} live` : ''})</label>
                 <input className="sc-input" id="capital" name="capital" inputMode="decimal" pattern="\d{1,7}(\.\d{1,2})?" defaultValue={agent.policy.capitalUsd} required />
               </div>
               <div className="sc-field">
@@ -207,9 +212,7 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
               <div className="sc-field">
                 <label htmlFor="mode">Mode</label>
                 <select className="sc-select" id="mode" name="mode" defaultValue={agent.mode}>
-                  <option value="paper">Paper — simulated fills, no real orders</option>
-                  <option value="approval" disabled={!liveReady}>Approve each trade — real orders after your OK</option>
-                  <option value="auto" disabled={!liveReady}>Automatic — real orders inside your limits</option>
+                  {modeOptions(agent.mode, liveReady).map((m) => <option key={m.value} value={m.value} disabled={m.disabled}>{m.label}</option>)}
                 </select>
               </div>
               {!agent.riskAcknowledgedAt && (
@@ -262,7 +265,7 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
                 const why = orderReason(o)
                 return (
                   <div key={o.id} className="sc-row">
-                    <span><span className="sc-row__name">{o.side === 'BUY' ? 'Buy' : 'Sell'} {o.productId}</span><span className="sc-row__symbol">{formatDateTime(o.createdAt)}</span>{why && <span className="sc-row__why">{why}</span>}</span>
+                    <span><span className="sc-row__name">{o.side === 'BUY' ? 'Buy' : 'Sell'} {o.productId}</span><span className="sc-row__symbol">{orderMeta(o)}</span>{why && <span className="sc-row__why">{why}</span>}</span>
                     <span className="sc-figs"><span className="sc-fig">{formatUsd(o.notionalUsd)}</span><Tag color={o.status === 'filled' ? 'green' : o.status === 'rejected' || o.status === 'failed' ? 'red' : 'cool-gray'}>{o.status.replace(/_/g, ' ')}</Tag></span>
                   </div>
                 )

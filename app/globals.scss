@@ -68,6 +68,8 @@ a { color: var(--cds-link-primary); }
 .sc-hero__run { @include type.type-style('label-01'); color: var(--cds-text-secondary); margin-top: $spacing-05; }
 .sc-fig { font-family: 'IBM Plex Mono', monospace; font-size: 0.875rem; line-height: 1.28572; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .sc-fig--lg { font-size: 2rem; line-height: 1.25; }
+.sc-fig__label { @include type.type-style('body-compact-02'); color: var(--cds-text-secondary); }
+.sc-hero__note { @include type.type-style('label-01'); color: var(--cds-text-secondary); margin-top: $spacing-02; }
 .sc-up { color: var(--sc-market-up); }
 .sc-down { color: var(--sc-market-down); }
 .sc-flat { color: var(--sc-market-flat); }
@@ -75,6 +77,7 @@ a { color: var(--cds-link-primary); }
 .sc-note { @include type.type-style('body-compact-01'); padding: $spacing-04 $spacing-05; background: var(--cds-layer-02); border: 1px solid var(--cds-border-subtle-01); }
 .sc-note--error { border-color: var(--cds-support-error); }
 .sc-note--ok { border-color: var(--cds-support-success); }
+.sc-note--warning { border-color: var(--cds-support-warning); }
 .sc-form { display: flex; flex-direction: column; gap: $spacing-05; max-width: 24rem; }
 .sc-field { display: flex; flex-direction: column; gap: $spacing-03; }
 .sc-field label { @include type.type-style('label-01'); color: var(--cds-text-secondary); }
