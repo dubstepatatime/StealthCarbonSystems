@@ -170,6 +170,11 @@ export const ledgers = pgTable(
     dayStartEquityUsd: money('day_start_equity_usd').notNull(),
     /** UTC calendar day the day-start equity belongs to, YYYY-MM-DD. */
     dayStartDate: text('day_start_date').notNull(),
+    /**
+     * Set when the owner resumes the agent after a circuit breaker stopped this book. The next time the
+     * book is marked, peak and day-start equity restart from the equity found then, and this is cleared.
+     */
+    rebaseBreakers: boolean('rebase_breakers').notNull().default(false),
     updatedAt: updatedAt(),
   },
   (t) => [primaryKey({ columns: [t.agentId, t.ledger] }), check('ledgers_ledger_ck', sql`${t.ledger} in ('paper','live')`), check('ledgers_cash_ck', sql`${t.cashUsd} >= 0`)],

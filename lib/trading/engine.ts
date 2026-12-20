@@ -9,7 +9,7 @@
  * tick therefore cannot place the same order twice.
  */
 import 'server-only'
-import { and, eq, gte, inArray, isNull, lt, lte, or, sql } from 'drizzle-orm'
+import { and, desc, eq, gte, inArray, isNull, lt, lte, or, sql } from 'drizzle-orm'
 import { effectivePlan } from '@/lib/billing/plans'
 import { createCoinbaseBroker } from '@/lib/coinbase/api'
 import { getConnectionView } from '@/lib/coinbase/connection'
@@ -150,6 +150,50 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
   return { ctx, broker, portfolio, mids }
 }
 
+type Book = typeof ledgers.$inferSelect
+
+/**
+ * Mark a book at `now`: roll the day, track the peak, record the equity, and return the baselines the
+ * circuit breakers measure against. The caller holds the agent's lease.
+ *
+ * A new UTC day opens at the last equity recorded for the book, not at the equity found now. Otherwise
+ * whatever was lost since the previous run would vanish from the first run of every day.
+ *
+ * A book whose owner resumed it after a halt starts over instead: peak and day start both become the
+ * equity found now, so the loss the owner has already reviewed does not stop the agent again.
+ */
+async function markBook(db: Db, agent: Agent, book: Book, equity: Big, cash: Big, now: Date): Promise<{ dayStartEquityUsd: Big; peakEquityUsd: Big }> {
+  const today = utcDay(now)
+  const mine = and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, book.ledger))
+  let dayStartEquityUsd = dec(book.dayStartEquityUsd)
+  let peakEquityUsd = maxBig(dec(book.peakEquityUsd), equity)
+  if (book.rebaseBreakers) {
+    dayStartEquityUsd = equity
+    peakEquityUsd = equity
+    await audit(db, {
+      userId: agent.userId,
+      actor: 'agent',
+      action: 'agent.breakers.rebased',
+      targetType: 'agent',
+      targetId: agent.id,
+      summary: `Circuit breakers rebased after your resume: the ${book.ledger} book's peak and day-start equity now start from $${usd(equity)}.`,
+      metadata: { ledger: book.ledger, equityUsd: usd(equity), previousPeakUsd: usd(dec(book.peakEquityUsd)), previousDayStartUsd: usd(dec(book.dayStartEquityUsd)) },
+    })
+  } else if (book.dayStartDate !== today) {
+    // This mark's own snapshot is written below, so the latest one is the previous mark (or a capital change since).
+    const [last] = await db
+      .select({ equityUsd: equitySnapshots.equityUsd })
+      .from(equitySnapshots)
+      .where(and(eq(equitySnapshots.agentId, agent.id), eq(equitySnapshots.ledger, book.ledger)))
+      .orderBy(desc(equitySnapshots.at), desc(equitySnapshots.id))
+      .limit(1)
+    dayStartEquityUsd = last ? dec(last.equityUsd) : equity
+  }
+  await db.update(ledgers).set({ dayStartDate: today, dayStartEquityUsd: toDecimalString(dayStartEquityUsd), peakEquityUsd: toDecimalString(peakEquityUsd), rebaseBreakers: false }).where(mine)
+  await db.insert(equitySnapshots).values({ agentId: agent.id, ledger: book.ledger, at: now, equityUsd: toDecimalString(equity), cashUsd: toDecimalString(cash) })
+  return { dayStartEquityUsd, peakEquityUsd }
+}
+
 const STATUS_OF: Record<PlaceOrderResult['status'], OrderStatus> = { filled: 'filled', partially_filled: 'partially_filled', submitted: 'submitted', cancelled: 'cancelled', failed: 'failed' }
 
 /** Send an approved ticket and record the outcome. Returns the portfolio afterwards. */
@@ -226,13 +270,8 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
     const equity = ctx.equityUsd
 
     // Roll the day, track the peak, then test the circuit breakers.
-    const today = utcDay(now)
-    const dayStartEquity = book.dayStartDate === today ? dec(book.dayStartEquityUsd) : equity
-    const peak = maxBig(dec(book.peakEquityUsd), equity)
-    await db.update(ledgers).set({ dayStartDate: today, dayStartEquityUsd: toDecimalString(dayStartEquity), peakEquityUsd: toDecimalString(peak) }).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, ledger)))
-    await db.insert(equitySnapshots).values({ agentId, ledger, at: now, equityUsd: toDecimalString(equity), cashUsd: toDecimalString(portfolio.cashUsd) })
-
-    const halt = checkHalts({ equityUsd: equity, dayStartEquityUsd: dayStartEquity, peakEquityUsd: peak, policy: agent.policy })
+    const baselines = await markBook(db, agent, book, equity, portfolio.cashUsd, now)
+    const halt = checkHalts({ equityUsd: equity, ...baselines, policy: agent.policy })
     if (halt) {
       await db.update(agents).set({ status: 'halted', haltReason: halt }).where(eq(agents.id, agentId))
       await audit(db, { userId: agent.userId, actor: 'agent', action: 'agent.halted', targetType: 'agent', targetId: agentId, summary: HALT_MESSAGES[halt], metadata: { equityUsd: usd(equity) } })
@@ -329,7 +368,8 @@ export async function decideOrder(db: Db, userId: string, orderId: string, appro
   if ('error' in prepared) return fail('failed', prepared.error)
   // Circuit breakers apply to approvals too: losses since the proposal may have crossed a limit.
   const [book] = await db.select().from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, order.ledger)))
-  const halt = book ? checkHalts({ equityUsd: prepared.ctx.equityUsd, dayStartEquityUsd: dec(book.dayStartEquityUsd), peakEquityUsd: maxBig(dec(book.peakEquityUsd), prepared.ctx.equityUsd), policy: agent.policy }) : null
+  // The book is marked exactly as a run marks it, so an approval sees the same day start and the same rebase after a resume.
+  const halt = book ? checkHalts({ equityUsd: prepared.ctx.equityUsd, ...(await markBook(db, agent, book, prepared.ctx.equityUsd, prepared.portfolio.cashUsd, now)), policy: agent.policy }) : null
   if (halt && order.side === 'BUY') {
     await db.update(agents).set({ status: 'halted', haltReason: halt }).where(eq(agents.id, agent.id))
     await audit(db, { userId, actor: 'agent', action: 'agent.halted', targetType: 'agent', targetId: agent.id, summary: HALT_MESSAGES[halt] })

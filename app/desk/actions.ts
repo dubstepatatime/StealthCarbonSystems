@@ -16,16 +16,15 @@ import { createCheckout, createPortal } from '@/lib/billing/stripe'
 import { disconnect, getConnectionView } from '@/lib/coinbase/connection'
 import { REQUESTED_SCOPES, startAuthorization } from '@/lib/coinbase/oauth'
 import { getDb } from '@/lib/db/client'
-import { agents, ledgers, oauthStates, subscriptions } from '@/lib/db/schema'
+import { agents, oauthStates, subscriptions } from '@/lib/db/schema'
 import { env } from '@/lib/env'
-import { audit } from '@/lib/security/audit'
 import { seal, sha256 } from '@/lib/security/crypto'
 import { rateLimit } from '@/lib/security/rate-limit'
 import { ipHash } from '@/lib/security/request'
+import { saveAgentSettings, setAgentStatus } from '@/lib/trading/controls'
 import { getDeskReport } from '@/lib/trading/desk'
 import { acquireLease, decideOrder, ensureAgent, releaseLease, runAgentTick } from '@/lib/trading/engine'
 import { defaultPolicy, parseRiskPolicy, PolicyError, RISK_PROFILES } from '@/lib/trading/limits'
-import { dec, toDecimalString } from '@/lib/trading/money'
 
 const RISK_DISCLOSURE_VERSION = '2026-11'
 
@@ -43,8 +42,7 @@ async function context() {
 export async function setStatus(formData: FormData) {
   const { user, db, agent, ip } = await context()
   const to = z.enum(['active', 'paused']).parse(formData.get('to'))
-  await db.update(agents).set({ status: to, haltReason: null, nextRunAt: to === 'active' ? new Date() : agent.nextRunAt }).where(and(eq(agents.id, agent.id), eq(agents.userId, user.id)))
-  await audit(db, { userId: user.id, actor: 'user', action: to === 'active' ? 'agent.resumed' : 'agent.paused', summary: to === 'active' ? 'Agent resumed.' : 'Agent paused. No new orders will be placed.', ipHash: ip })
+  await setAgentStatus(db, { userId: user.id, agentId: agent.id, to, ipHash: ip })
   done(to === 'active' ? 'resumed' : 'paused')
 }
 
@@ -81,35 +79,9 @@ export async function saveSettings(formData: FormData) {
     if (!acknowledgedAt) done('need-ack')
   }
 
-  // Hold the agent's execution lock so no run or approval moves the book while capital changes,
-  // and commit the books, the policy and the audit event together or not at all.
-  if (!(await acquireLease(db, agent.id))) done('busy')
-  let outcome = 'saved'
-  try {
-    await db.transaction(async (tx) => {
-      const [current] = await tx.select().from(agents).where(and(eq(agents.id, agent.id), eq(agents.userId, user.id)))
-      const delta = dec(policy!.capitalUsd).minus(current!.policy.capitalUsd)
-      if (!delta.eq(0)) {
-        // Capital is added to or taken from the agent's cash on every book; it cannot take out more cash than a book holds.
-        const books = await tx.select().from(ledgers).where(eq(ledgers.agentId, agent.id))
-        if (books.some((b) => dec(b.cashUsd).plus(delta).lt(0))) {
-          outcome = 'capital-in-use'
-          return
-        }
-        for (const b of books) {
-          await tx.update(ledgers).set({ cashUsd: toDecimalString(dec(b.cashUsd).plus(delta)), peakEquityUsd: toDecimalString(dec(b.peakEquityUsd).plus(delta)), dayStartEquityUsd: toDecimalString(dec(b.dayStartEquityUsd).plus(delta)) }).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, b.ledger)))
-        }
-      }
-      await tx
-        .update(agents)
-        .set({ policy: policy!, riskProfile: input.profile as (typeof RISK_PROFILES)[number], mode: input.mode, cadenceMinutes: plan.minCadenceMinutes, riskAcknowledgedAt: acknowledgedAt, riskDisclosureVersion: acknowledgedAt ? RISK_DISCLOSURE_VERSION : null })
-        .where(and(eq(agents.id, agent.id), eq(agents.userId, user.id)))
-      await audit(tx, { userId: user.id, actor: 'user', action: 'agent.settings.changed', summary: `Settings saved: ${input.mode} mode, ${input.profile} profile, $${policy!.capitalUsd} capital.`, metadata: { mode: input.mode, profile: input.profile, capitalUsd: policy!.capitalUsd }, ipHash: ip })
-    })
-  } finally {
-    await releaseLease(db, agent.id)
-  }
-  done(outcome)
+  // The books, the policy and the audit event change together, under the agent's execution lock.
+  const profile = input.profile as (typeof RISK_PROFILES)[number]
+  done(await saveAgentSettings(db, user.id, agent.id, { policy: policy!, riskProfile: profile, mode: input.mode, cadenceMinutes: plan.minCadenceMinutes, riskAcknowledgedAt: acknowledgedAt, riskDisclosureVersion: acknowledgedAt ? RISK_DISCLOSURE_VERSION : null, ipHash: ip }))
 }
 
 export async function runNow() {
