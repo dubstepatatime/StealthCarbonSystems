@@ -11,7 +11,7 @@ import 'server-only'
 import { z } from 'zod'
 import type { Db } from '@/lib/db/client'
 import { fetchProductSpecs, fetchSpotProducts, fetchTopOfBook } from '@/lib/markets/providers/coinbase'
-import { OrderOutcomeUnknownError, type Broker, type OrderLookup, type PlaceOrderRequest, type PlaceOrderResult } from '@/lib/trading/broker'
+import { OrderOutcomeUnknownError, parseChange24hPct, type Broker, type OrderLookup, type PlaceOrderRequest, type PlaceOrderResult } from '@/lib/trading/broker'
 import { TRADABLE_PRODUCTS } from '@/lib/trading/limits'
 import { dec, tryDec, ZERO, type Big } from '@/lib/trading/money'
 import type { TopOfBook } from '@/lib/trading/types'
@@ -177,8 +177,7 @@ export async function createCoinbaseBroker(db: Db, userId: string): Promise<Brok
       const out: Record<string, TopOfBook> = {}
       await Promise.all(
         allowed.map(async (id) => {
-          const pct = Number(products.get(id)?.price_percentage_change_24h)
-          out[id] = await fetchTopOfBook(id, {}, Number.isFinite(pct) ? pct : null)
+          out[id] = await fetchTopOfBook(id, {}, parseChange24hPct(products.get(id)?.price_percentage_change_24h))
         }),
       )
       return out

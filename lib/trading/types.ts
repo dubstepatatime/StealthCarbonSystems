@@ -80,7 +80,7 @@ export interface TopOfBook {
   ask: Big
   /** When the quote was observed. */
   asOf: Date
-  /** 24-hour change in percent, when the venue reports it. */
+  /** 24-hour change in percent; null when the venue does not report it, which pauses buys. */
   change24hPct: number | null
 }
 
@@ -126,6 +126,7 @@ export type RiskCheckCode =
   | 'KILL_SWITCH'
   | 'AGENT_STATUS'
   | 'LIVE_PREREQUISITES'
+  | 'LIVE_ENTITLEMENT'
   | 'PRODUCT_ALLOWED'
   | 'PRODUCT_TRADABLE'
   | 'QUOTE_FRESH'

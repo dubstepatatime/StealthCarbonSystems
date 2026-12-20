@@ -50,7 +50,7 @@ export function context(over: Partial<RiskContext> & { policyOver?: Partial<Risk
     status: 'active',
     ledger: 'paper',
     platformKillSwitch: false,
-    live: { entitled: false, brokerConnected: false, brokerCanTrade: false, twoFactorEnabled: false, riskAcknowledged: false },
+    live: { subscriptionActive: false, capitalWithinPlan: false, brokerConnected: false, brokerCanTrade: false, twoFactorEnabled: false, riskAcknowledged: false },
     policy,
     portfolio: pf,
     equityUsd: equity,

@@ -12,15 +12,18 @@
  *     whether what is left is still worth sending.
  *
  * Orders that reduce risk (sells) are never blocked by counters meant to stop
- * over-trading: a daily cap must not trap someone in a position.
+ * over-trading, nor by what the subscription covers: a daily cap, a lapsed
+ * payment or a downgrade must not trap someone in a position.
  */
 import { PLATFORM_LIMITS, TRADABLE_PRODUCTS } from './limits'
 import { bpsOf, ceilTo, dec, floorTo, formatTo, maxBig, minBig, pctOf, toDecimalString, usd, ZERO, type Big } from './money'
 import type { AgentMode, AgentPortfolio, AgentStatus, HaltReason, Ledger, ProductSpec, RiskCheck, RiskCheckCode, RiskDecision, RiskPolicy, TopOfBook, TradeIntent } from './types'
 
 export interface LivePrerequisites {
-  /** The subscription allows live trading. */
-  entitled: boolean
+  /** The subscription allows live trading. Needed to buy; never needed to sell. */
+  subscriptionActive: boolean
+  /** The agent's capital fits what the plan allows. Needed to buy; never needed to sell. */
+  capitalWithinPlan: boolean
   brokerConnected: boolean
   /** The connection carries the trade permission. */
   brokerCanTrade: boolean
@@ -89,6 +92,16 @@ export const HALT_MESSAGES: Record<HaltReason, string> = {
 
 const PLATFORM_SET: ReadonlySet<string> = new Set(TRADABLE_PRODUCTS)
 
+/**
+ * Why the plan does not cover new live buys, or null when it does.
+ * A plan that does not allow live trading has no live capital limit to speak of, so that comes first.
+ */
+export function buyingBlockedBy(live: Pick<LivePrerequisites, 'subscriptionActive' | 'capitalWithinPlan'>): string | null {
+  if (!live.subscriptionActive) return 'Buying is off: live trading needs an active subscription.'
+  if (!live.capitalWithinPlan) return "Buying is off: the agent's capital is above your plan's limit."
+  return null
+}
+
 export function evaluateIntent(intent: TradeIntent, ctx: RiskContext): RiskDecision {
   const checks: RiskCheck[] = []
   let failed = false
@@ -121,16 +134,19 @@ export function evaluateIntent(intent: TradeIntent, ctx: RiskContext): RiskDecis
   if (ctx.ledger === 'live') {
     const missing: string[] = []
     if (ctx.mode === 'paper') missing.push('the agent is in paper mode')
-    if (!ctx.live.entitled) missing.push('an active subscription')
     if (!ctx.live.brokerConnected) missing.push('a linked Coinbase account')
     else if (!ctx.live.brokerCanTrade) missing.push('trade permission on the Coinbase link')
     if (!ctx.live.twoFactorEnabled) missing.push('two-factor authentication')
     if (!ctx.live.riskAcknowledged) missing.push('the risk acknowledgement')
-    if (missing.length) {
-      fail('LIVE_PREREQUISITES', `Live trading needs ${missing.join(', ')}.`)
-      return reject()
+    if (missing.length) fail('LIVE_PREREQUISITES', `Live trading needs ${missing.join(', ')}.`)
+    else pass('LIVE_PREREQUISITES', 'Coinbase link, two-factor and risk acknowledgement are in place.')
+    // What the plan covers gates new risk only. An agent whose subscription lapsed or was downgraded must still be able to sell what it holds.
+    if (isBuy) {
+      const blocked = buyingBlockedBy(ctx.live)
+      if (blocked) fail('LIVE_ENTITLEMENT', blocked)
+      else pass('LIVE_ENTITLEMENT', 'The subscription covers live trading at this capital.')
     }
-    pass('LIVE_PREREQUISITES', 'Subscription, Coinbase link, two-factor and risk acknowledgement are in place.')
+    if (failed) return reject()
   } else if (ctx.mode !== 'paper') {
     // A live-mode agent must never be evaluated against the paper book, or the reverse.
     fail('LIVE_PREREQUISITES', 'Ledger and mode disagree.')
@@ -240,8 +256,15 @@ export function evaluateIntent(intent: TradeIntent, ctx: RiskContext): RiskDecis
   }
 
   // ---- buys: every limit applies ---------------------------------------------
-  if (quote.change24hPct !== null && Math.abs(quote.change24hPct) > PLATFORM_LIMITS.volatilityHaltPct) {
-    fail('VOLATILITY_HALT', `${productId} moved ${quote.change24hPct.toFixed(1)}% in 24h; buys pause above ${PLATFORM_LIMITS.volatilityHaltPct}%.`)
+  // Typed as a number or null, but it comes from the venue: anything else is treated as not reported.
+  const change24hPct: unknown = quote.change24hPct
+  if (typeof change24hPct !== 'number' || !Number.isFinite(change24hPct)) {
+    // An unknown move is not a calm one. The venue tends to drop this figure exactly when something is wrong.
+    fail('VOLATILITY_HALT', `The 24h move of ${productId} is not known; buys pause until it is.`)
+    return reject()
+  }
+  if (Math.abs(change24hPct) > PLATFORM_LIMITS.volatilityHaltPct) {
+    fail('VOLATILITY_HALT', `${productId} moved ${change24hPct.toFixed(1)}% in 24h; buys pause above ${PLATFORM_LIMITS.volatilityHaltPct}%.`)
     return reject()
   }
   pass('VOLATILITY_HALT', 'Within the 24h move limit.')

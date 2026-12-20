@@ -4,7 +4,7 @@ import { dec } from '@/lib/trading/money'
 import { checkHalts, evaluateIntent } from '@/lib/trading/risk'
 import { adjustedCodes, buy, context, failedCodes, NOW, portfolio, quote, sell } from './helpers'
 
-const LIVE_OK = { entitled: true, brokerConnected: true, brokerCanTrade: true, twoFactorEnabled: true, riskAcknowledged: true }
+const LIVE_OK = { subscriptionActive: true, capitalWithinPlan: true, brokerConnected: true, brokerCanTrade: true, twoFactorEnabled: true, riskAcknowledged: true }
 
 describe('evaluateIntent — hard gates', () => {
   it('approves an ordinary paper buy and prices it inside the collar', () => {
@@ -35,7 +35,8 @@ describe('evaluateIntent — hard gates', () => {
     for (const missing of Object.keys(LIVE_OK) as (keyof typeof LIVE_OK)[]) {
       const d = evaluateIntent(buy(1_000), context({ ledger: 'live', mode: 'auto', live: { ...LIVE_OK, [missing]: false }, exchangeAvailable: { usd: dec(10_000), base: {} } }))
       expect(d.approved, missing).toBe(false)
-      expect(failedCodes(d.checks)).toEqual(['LIVE_PREREQUISITES'])
+      // What the plan covers is its own check, so a run can tell "buying is off" from a broken link.
+      expect(failedCodes(d.checks)).toEqual([missing === 'subscriptionActive' || missing === 'capitalWithinPlan' ? 'LIVE_ENTITLEMENT' : 'LIVE_PREREQUISITES'])
     }
     const ok = evaluateIntent(buy(1_000), context({ ledger: 'live', mode: 'auto', live: LIVE_OK, exchangeAvailable: { usd: dec(10_000), base: {} } }))
     expect(ok.approved).toBe(true)
@@ -85,6 +86,19 @@ describe('evaluateIntent — hard gates', () => {
       const c = context({ quotes: { 'BTC-USD': quote(59_990, 60_010, { change24hPct: change }) } })
       expect(failedCodes(evaluateIntent(buy(1_000), c).checks)).toEqual(['VOLATILITY_HALT'])
     }
+  })
+
+  it('pauses buys, and only buys, when the 24h move is not reported', () => {
+    for (const change of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY, '1.2']) {
+      const c = context({ portfolio: portfolio(7_600, { 'BTC-USD': { qty: 0.04, cost: 2_400 } }), quotes: { 'BTC-USD': quote(59_990, 60_010, { change24hPct: change as number | null }) } })
+      const d = evaluateIntent(buy(500), c)
+      expect(d.approved, String(change)).toBe(false)
+      expect(failedCodes(d.checks), String(change)).toEqual(['VOLATILITY_HALT'])
+      expect(evaluateIntent(sell(500), c).approved, String(change)).toBe(true)
+      expect(evaluateIntent(sell(1, 'BTC-USD', true), c).approved, String(change)).toBe(true)
+    }
+    // A reported move of nothing at all is a number, and passes.
+    expect(evaluateIntent(buy(500), context({ quotes: { 'BTC-USD': quote(59_990, 60_010, { change24hPct: 0 }) } })).approved).toBe(true)
   })
 
   it('enforces the per-product cooldown and the daily buy count', () => {
@@ -225,6 +239,50 @@ describe('evaluateIntent — sells', () => {
   it('leaves dust alone', () => {
     const c = context({ portfolio: portfolio(1_000, { 'BTC-USD': { qty: 0.000001, cost: 0.06 } }) })
     expect(failedCodes(evaluateIntent(sell(1, 'BTC-USD', true), c).checks)).toEqual(['ORDER_SIZE_MIN'])
+  })
+})
+
+describe('evaluateIntent — what the plan covers', () => {
+  const holding = (live: typeof LIVE_OK, over: Parameters<typeof context>[0] = {}) =>
+    context({ ledger: 'live', mode: 'auto', live, portfolio: portfolio(7_600, { 'BTC-USD': { qty: 0.04, cost: 2_400 } }), exchangeAvailable: { usd: dec(10_000), base: { 'BTC-USD': dec('0.04') } }, ...over })
+  const failures = (checks: { code: string; outcome: string; message: string }[]) => checks.filter((c) => c.outcome === 'fail')
+
+  it('lets a live agent with no subscription sell, and refuses its buys with the subscription message', () => {
+    const c = holding({ ...LIVE_OK, subscriptionActive: false })
+    const exit = evaluateIntent(sell(1, 'BTC-USD', true), c)
+    expect(exit.approved).toBe(true)
+    expect(exit.ticket!.baseSize).toBe('0.04000000')
+    expect(evaluateIntent(sell(500), c).approved).toBe(true)
+
+    const d = evaluateIntent(buy(500), c)
+    expect(d.approved).toBe(false)
+    expect(d.ticket).toBeNull()
+    expect(failures(d.checks)).toEqual([{ code: 'LIVE_ENTITLEMENT', outcome: 'fail', message: 'Buying is off: live trading needs an active subscription.' }])
+  })
+
+  it('says so when it is the capital, not the subscription, that the plan does not cover', () => {
+    const c = holding({ ...LIVE_OK, capitalWithinPlan: false })
+    expect(evaluateIntent(sell(1, 'BTC-USD', true), c).approved).toBe(true)
+    const d = evaluateIntent(buy(500), c)
+    expect(d.approved).toBe(false)
+    expect(failures(d.checks)).toEqual([{ code: 'LIVE_ENTITLEMENT', outcome: 'fail', message: "Buying is off: the agent's capital is above your plan's limit." }])
+  })
+
+  it('still holds a sell without a subscription to every other gate', () => {
+    const lapsed = { ...LIVE_OK, subscriptionActive: false, capitalWithinPlan: false }
+    const exit = sell(1, 'BTC-USD', true)
+    expect(failedCodes(evaluateIntent(exit, holding(lapsed, { platformKillSwitch: true })).checks)).toEqual(['KILL_SWITCH'])
+    expect(failedCodes(evaluateIntent(exit, holding(lapsed, { status: 'paused' })).checks)).toEqual(['AGENT_STATUS'])
+    for (const missing of ['brokerConnected', 'brokerCanTrade', 'twoFactorEnabled', 'riskAcknowledged'] as const) {
+      expect(failedCodes(evaluateIntent(exit, holding({ ...lapsed, [missing]: false })).checks), missing).toEqual(['LIVE_PREREQUISITES'])
+    }
+    expect(failedCodes(evaluateIntent(exit, holding(lapsed, { quotes: {} })).checks)).toEqual(['QUOTE_FRESH'])
+    expect(failedCodes(evaluateIntent(exit, holding(lapsed, { exchangeAvailable: { usd: dec(0), base: {} } })).checks)).toEqual(['EXCHANGE_BALANCE'])
+  })
+
+  it('names both what is missing and what the plan does not cover on a buy', () => {
+    const d = evaluateIntent(buy(500), holding({ ...LIVE_OK, subscriptionActive: false, twoFactorEnabled: false }))
+    expect(failedCodes(d.checks)).toEqual(['LIVE_PREREQUISITES', 'LIVE_ENTITLEMENT'])
   })
 })
 

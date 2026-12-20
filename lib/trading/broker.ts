@@ -3,8 +3,19 @@
  * order is simulated or sent to Coinbase is decided by which implementation it
  * is handed, never by a flag inside the order.
  */
-import { bpsOf, dec, maxBig, minBig, type Big } from './money'
+import { bpsOf, dec, maxBig, minBig, toNumber, tryDec, type Big } from './money'
 import type { Fill, Ledger, OrderTicket, ProductSpec, Side, TopOfBook } from './types'
+
+/**
+ * The venue's 24-hour change in percent, as it enters a quote. Null unless it is a plain decimal.
+ *
+ * Never `Number(value)`: that reads null and the empty string as 0, a calm market, and the risk engine
+ * pauses buys on a figure that is not reported.
+ */
+export function parseChange24hPct(value: unknown): number | null {
+  const parsed = tryDec(value)
+  return parsed ? toNumber(parsed) : null
+}
 
 export interface PlaceOrderRequest {
   /** Idempotency key. The same key must never create two orders. */

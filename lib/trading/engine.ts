@@ -135,14 +135,15 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
       turnover = turnover.plus(o.notionalUsd)
     }
   }
+  const plan = effectivePlan(sub)
   const ctx: RiskContext = {
     now,
     mode: agent.mode,
     status: agent.status,
     ledger,
     platformKillSwitch: await platformHalted(db),
-    // A downgrade shrinks what the plan allows; the agent's stored capital must still fit it.
-    live: { entitled: effectivePlan(sub).liveTrading && dec(agent.policy.capitalUsd).lte(effectivePlan(sub).maxCapitalUsd), brokerConnected: link.linked && !link.needsReauth, brokerCanTrade: link.canTrade, twoFactorEnabled: Boolean(owner?.twoFactorEnabled), riskAcknowledged: Boolean(agent.riskAcknowledgedAt) },
+    // A downgrade shrinks what the plan allows; the agent's stored capital must still fit it. Both gate buys only.
+    live: { subscriptionActive: plan.liveTrading, capitalWithinPlan: dec(agent.policy.capitalUsd).lte(plan.maxCapitalUsd), brokerConnected: link.linked && !link.needsReauth, brokerCanTrade: link.canTrade, twoFactorEnabled: Boolean(owner?.twoFactorEnabled), riskAcknowledged: Boolean(agent.riskAcknowledgedAt) },
     policy: agent.policy,
     portfolio,
     equityUsd: valuation.equityUsd,
@@ -350,6 +351,9 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
     let rejected = 0
     let filled = 0
     let stopped: AgentRunSummary['stopped']
+    /** Buys this run that the plan does not cover, and the reason the risk engine gave. */
+    let uncoveredBuys = 0
+    let buyingOff: string | undefined
 
     for (const intent of intents) {
       // Re-mark after each fill so later checks see the cash and positions as they now are.
@@ -380,6 +384,11 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
         .returning({ id: orders.id })
       if (!decision.approved) {
         rejected++
+        const uncovered = decision.checks.find((c) => c.code === 'LIVE_ENTITLEMENT' && c.outcome === 'fail')
+        if (uncovered) {
+          uncoveredBuys++
+          buyingOff = uncovered.message
+        }
         continue
       }
       approved++
@@ -410,7 +419,15 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
         }
       }
     }
-    return finish({ outcome: intents.length ? 'ok' : 'no_trades', summary: { regime: desk.report.regime, equityUsd: usd(equity), targets, intents: intents.length, approved, rejected, filled, ...(stopped && { stopped, note: 'Stopped early: an order was sent and its outcome is not known yet. Nothing more is sent until it is settled.' }) } })
+    const notes: string[] = []
+    if (stopped) notes.push('Stopped early: an order was sent and its outcome is not known yet. Nothing more is sent until it is settled.')
+    if (buyingOff) {
+      // One entry for the run, not one per order: every buy was refused for the same reason. Rejected orders alone would leave the owner guessing why the agent stopped buying.
+      const told = `${buyingOff} ${uncoveredBuys === 1 ? '1 buy was' : `${uncoveredBuys} buys were`} not placed on this run. The agent can still sell what it holds.`
+      await audit(db, { userId: agent.userId, actor: 'agent', action: 'agent.buying.off', targetType: 'agent', targetId: agentId, summary: told, metadata: { ledger, runId, rejectedBuys: uncoveredBuys, subscriptionActive: ctx.live.subscriptionActive, capitalWithinPlan: ctx.live.capitalWithinPlan, capitalUsd: agent.policy.capitalUsd } })
+      notes.push(told)
+    }
+    return finish({ outcome: intents.length ? 'ok' : 'no_trades', summary: { regime: desk.report.regime, equityUsd: usd(equity), targets, intents: intents.length, approved, rejected, filled, ...(stopped && { stopped }), ...(notes.length > 0 && { note: notes.join(' ') }) } })
   } catch (err) {
     return finish({ outcome: 'error', summary: {}, error: err instanceof Error ? err.message.slice(0, 300) : 'Unknown error' })
   }
