@@ -2,6 +2,12 @@ import { getDb } from '@/lib/db/client'
 import { handleWebhook } from '@/lib/billing/stripe'
 
 export const dynamic = 'force-dynamic'
+/**
+ * Seconds. One delivery makes one Stripe call, which the client may stretch to about 32 s (three 10 s
+ * attempts plus backoff); the rest is room for the database. A delivery cut off at this limit is not
+ * lost: its marker stays unprocessed and Stripe's retry does the work.
+ */
+export const maxDuration = 60
 
 /** Stripe calls this. The signature over the raw body is the only thing trusted. */
 export async function POST(request: Request) {

@@ -93,20 +93,46 @@ export const refreshTokens = (refreshToken: string) => tokenRequest({ grant_type
 export const unexpectedScopes = (granted: string[]) => granted.filter((s) => !ALLOWED.has(s))
 export const canTrade = (granted: string[]) => TRADE_SCOPES.every((s) => granted.includes(s))
 
-/** Best effort: Coinbase answers 200 whether or not the token was live. Always delete local tokens afterwards. */
-export async function revoke(accessToken: string): Promise<void> {
+/** What a verified grant allows, in words, built from the scopes Coinbase actually returned. */
+export const describeGrant = (granted: string[]) =>
+  `Permissions granted: ${granted.join(', ')}. ${canTrade(granted) ? 'The agent can place buy and sell orders.' : 'The agent cannot place orders: the buy and sell permissions were not both granted.'}`
+
+/**
+ * Ask Coinbase to revoke one token. True when Coinbase accepted the request,
+ * false when it failed or could not be sent. Coinbase answers 200 whether or
+ * not the token was live, so true means "asked and acknowledged", and callers
+ * delete their local tokens either way.
+ *
+ * A refresh token is sent in the form body with the client credentials only
+ * (RFC 7009); it is not a bearer credential, so it never goes in a header.
+ */
+export async function revoke(token: string, kind: 'access_token' | 'refresh_token'): Promise<boolean> {
   const cfg = env.coinbase()
-  if (!cfg) return
+  if (!cfg) return false
   try {
-    await fetch(REVOKE_URL, {
+    const res = await fetch(REVOKE_URL, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Bearer ${accessToken}` },
-      body: new URLSearchParams({ token: accessToken, client_id: cfg.clientId, client_secret: cfg.clientSecret }),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(kind === 'access_token' ? { Authorization: `Bearer ${token}` } : {}) },
+      body: new URLSearchParams({ token, token_type_hint: kind, client_id: cfg.clientId, client_secret: cfg.clientSecret }),
       cache: 'no-store',
       redirect: 'error',
       signal: AbortSignal.timeout(10_000),
     })
+    return res.ok
   } catch {
-    /* the local tokens are deleted regardless */
+    return false
   }
+}
+
+/**
+ * Revoke a whole grant. The refresh token goes first: it is the long-lived
+ * credential, and the access token beside it has usually expired already.
+ * `accessToken` is null when the caller knows it is expired or cannot read it.
+ * True only when something was sent and every request was accepted.
+ */
+export async function revokeGrant(tokens: { accessToken: string | null; refreshToken: string | null }): Promise<boolean> {
+  const results: boolean[] = []
+  if (tokens.refreshToken) results.push(await revoke(tokens.refreshToken, 'refresh_token'))
+  if (tokens.accessToken) results.push(await revoke(tokens.accessToken, 'access_token'))
+  return results.length > 0 && results.every(Boolean)
 }

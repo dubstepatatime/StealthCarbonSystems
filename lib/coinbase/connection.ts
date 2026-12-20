@@ -11,9 +11,37 @@ import type { Db } from '@/lib/db/client'
 import { agents, coinbaseConnections, ledgers, positions } from '@/lib/db/schema'
 import { open, seal } from '@/lib/security/crypto'
 import { audit } from '@/lib/security/audit'
-import { canTrade, OAuthError, refreshTokens, revoke, type TokenSet } from './oauth'
+import { canTrade, OAuthError, refreshTokens, revokeGrant, type TokenSet } from './oauth'
 
 const aad = (userId: string, kind: 'access' | 'refresh') => `coinbase:${kind}:${userId}`
+
+/** A stored token in the clear, or null when it cannot be decrypted (the key changed, or the row was tampered with). */
+function unseal(sealed: string, userId: string, kind: 'access' | 'refresh'): string | null {
+  try {
+    return open(sealed, aad(userId, kind))
+  } catch {
+    return null
+  }
+}
+
+type StoredTokens = Pick<typeof coinbaseConnections.$inferSelect, 'accessTokenEnc' | 'refreshTokenEnc' | 'accessExpiresAt'>
+
+/**
+ * Revoke a stored link at Coinbase. The refresh token is what matters: the
+ * stored access token has usually expired, and is only sent while it is still
+ * live. False when the refresh token could not be read or Coinbase did not
+ * accept the request; the caller removes the local tokens either way.
+ */
+async function revokeStored(userId: string, row: StoredTokens): Promise<boolean> {
+  const refreshToken = row.refreshTokenEnc ? unseal(row.refreshTokenEnc, userId, 'refresh') : null
+  const accessToken = row.accessExpiresAt.getTime() > Date.now() ? unseal(row.accessTokenEnc, userId, 'access') : null
+  if (row.refreshTokenEnc && !refreshToken) {
+    // The long-lived credential is unreadable, so the grant cannot be ended from here.
+    if (accessToken) await revokeGrant({ accessToken, refreshToken: null })
+    return false
+  }
+  return revokeGrant({ accessToken, refreshToken })
+}
 
 export interface ConnectionView {
   linked: boolean
@@ -44,9 +72,15 @@ export async function resetLiveBook(db: Db, userId: string): Promise<void> {
   })
 }
 
-export async function saveConnection(db: Db, userId: string, tokens: TokenSet, coinbaseUserId: string): Promise<void> {
+/**
+ * Store a new link, replacing any earlier one. The earlier grant is revoked at
+ * Coinbase once the new tokens are safely stored (a failed save must not cost
+ * the user the link they had). `previousRevoked` is null when there was
+ * nothing to replace.
+ */
+export async function saveConnection(db: Db, userId: string, tokens: TokenSet, coinbaseUserId: string): Promise<{ previousRevoked: boolean | null }> {
   if (!tokens.refreshToken) throw new OAuthError('no_refresh_token')
-  const [previous] = await db.select({ coinbaseUserId: coinbaseConnections.coinbaseUserId }).from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
+  const [previous] = await db.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
   if (previous && previous.coinbaseUserId !== coinbaseUserId) await resetLiveBook(db, userId)
   const values = {
     userId,
@@ -59,7 +93,11 @@ export async function saveConnection(db: Db, userId: string, tokens: TokenSet, c
     lastError: null,
   }
   await db.insert(coinbaseConnections).values(values).onConflictDoUpdate({ target: coinbaseConnections.userId, set: values })
+  return { previousRevoked: previous ? await revokeStored(userId, previous) : null }
 }
+
+/** Stored as `lastError` when a token no longer decrypts, e.g. after TOKEN_ENCRYPTION_KEY changed. Only linking again recovers. */
+const UNDECRYPTABLE = 'undecryptable'
 
 /** A valid access token for this user, refreshing if it is about to expire. Null when there is no usable link. */
 export async function getAccessToken(db: Db, userId: string): Promise<string | null> {
@@ -67,10 +105,17 @@ export async function getAccessToken(db: Db, userId: string): Promise<string | n
     await tx.execute(sql`select 1 from ${coinbaseConnections} where ${coinbaseConnections.userId} = ${userId} for update`)
     const [row] = await tx.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
     if (!row || row.status !== 'active') return null
-    if (row.accessExpiresAt.getTime() - Date.now() > 90_000) return open(row.accessTokenEnc, aad(userId, 'access'))
+    // A token that will not decrypt never will: say so on the row, so the desk asks for a new link instead of every run failing.
+    const undecryptable = async (): Promise<null> => {
+      await tx.update(coinbaseConnections).set({ status: 'needs_reauth', lastError: UNDECRYPTABLE }).where(eq(coinbaseConnections.userId, userId))
+      return null
+    }
+    if (row.accessExpiresAt.getTime() - Date.now() > 90_000) return unseal(row.accessTokenEnc, userId, 'access') ?? undecryptable()
     if (!row.refreshTokenEnc) return null
+    const refreshToken = unseal(row.refreshTokenEnc, userId, 'refresh')
+    if (!refreshToken) return undecryptable()
     try {
-      const next = await refreshTokens(open(row.refreshTokenEnc, aad(userId, 'refresh')))
+      const next = await refreshTokens(refreshToken)
       await tx
         .update(coinbaseConnections)
         .set({
@@ -98,12 +143,16 @@ export async function markNeedsReauth(db: Db, userId: string, reason: string): P
 export async function disconnect(db: Db, userId: string): Promise<void> {
   const [row] = await db.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
   if (!row) return
-  try {
-    await revoke(open(row.accessTokenEnc, aad(userId, 'access')))
-  } catch {
-    /* delete locally regardless */
-  }
+  const revoked = await revokeStored(userId, row)
   await db.delete(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
   await resetLiveBook(db, userId)
-  await audit(db, { userId, actor: 'user', action: 'coinbase.unlinked', summary: 'Coinbase account unlinked and tokens deleted.' })
+  await audit(db, {
+    userId,
+    actor: 'user',
+    action: 'coinbase.unlinked',
+    summary: revoked
+      ? 'Coinbase account unlinked and tokens deleted. Coinbase accepted the request to revoke this app\'s access.'
+      : 'Coinbase account unlinked and tokens deleted. Coinbase did not confirm the revoke: remove this app in your Coinbase settings to be sure.',
+    metadata: { revoked },
+  })
 }

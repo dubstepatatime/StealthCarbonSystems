@@ -12,11 +12,18 @@ import { env } from '@/lib/env'
 import { audit } from '@/lib/security/audit'
 import type { PlanId } from './plans'
 
+/**
+ * How long one Stripe call may take: each attempt is cut off at the timeout, and a failed attempt is
+ * retried this many times. The webhook route's maxDuration has to cover it (tests/billing/webhook.test.ts).
+ */
+export const STRIPE_TIMEOUT_MS = 10_000
+export const STRIPE_MAX_RETRIES = 2
+
 let client: Stripe | undefined
 export function stripe(): Stripe | null {
   const cfg = env.stripe()
   if (!cfg) return null
-  client ??= new Stripe(cfg.secretKey, { maxNetworkRetries: 2, timeout: 10_000, appInfo: { name: 'agentic-trading-desk' } })
+  client ??= new Stripe(cfg.secretKey, { maxNetworkRetries: STRIPE_MAX_RETRIES, timeout: STRIPE_TIMEOUT_MS, appInfo: { name: 'agentic-trading-desk' } })
   return client
 }
 
@@ -61,27 +68,37 @@ export async function createPortal(db: Db, userId: string): Promise<string> {
   return session.url
 }
 
-/** Copy the customer's current subscription from Stripe into our table. Stripe is the source of truth. */
+/**
+ * Copy the customer's current subscription from Stripe into our table. Stripe is the source of truth,
+ * so running this twice is harmless.
+ *
+ * The customer's row stays locked from before the read from Stripe until the write. Two syncs for one
+ * customer (the same event delivered twice, or the burst of events a checkout produces) therefore run
+ * one after the other, and the row ends up holding the later read. Without the lock the sync that read
+ * first could write last and put an out-of-date status back.
+ */
 export async function syncCustomer(db: Db, customerId: string): Promise<void> {
   const s = stripe()
   if (!s) return
-  const [row] = await db.select().from(subscriptions).where(eq(subscriptions.stripeCustomerId, customerId))
-  if (!row) return
-  const list = await s.subscriptions.list({ customer: customerId, status: 'all', limit: 5 })
-  const sub = list.data.find((x) => x.status === 'active' || x.status === 'trialing') ?? list.data[0]
-  if (!sub) {
-    await db.update(subscriptions).set({ plan: 'free', status: 'none', stripeSubscriptionId: null, priceId: null, currentPeriodEnd: null, cancelAtPeriodEnd: false }).where(eq(subscriptions.userId, row.userId))
-    return
-  }
-  const item = sub.items.data[0]
-  // The period end moved from the subscription to its items in newer API versions; read either.
-  const periodEnd = (item as unknown as { current_period_end?: number } | undefined)?.current_period_end ?? (sub as unknown as { current_period_end?: number }).current_period_end
-  const plan = planForPrice(item?.price.id)
-  await db
-    .update(subscriptions)
-    .set({ plan, status: sub.status, stripeSubscriptionId: sub.id, priceId: item?.price.id ?? null, currentPeriodEnd: periodEnd ? new Date(periodEnd * 1000) : null, cancelAtPeriodEnd: sub.cancel_at_period_end })
-    .where(eq(subscriptions.userId, row.userId))
-  await audit(db, { userId: row.userId, actor: 'system', action: 'billing.synced', summary: `Subscription is ${sub.status} on the ${plan} plan.` })
+  await db.transaction(async (tx) => {
+    const [row] = await tx.select().from(subscriptions).where(eq(subscriptions.stripeCustomerId, customerId)).for('update')
+    if (!row) return
+    const list = await s.subscriptions.list({ customer: customerId, status: 'all', limit: 5 })
+    const sub = list.data.find((x) => x.status === 'active' || x.status === 'trialing') ?? list.data[0]
+    if (!sub) {
+      await tx.update(subscriptions).set({ plan: 'free', status: 'none', stripeSubscriptionId: null, priceId: null, currentPeriodEnd: null, cancelAtPeriodEnd: false }).where(eq(subscriptions.userId, row.userId))
+      return
+    }
+    const item = sub.items.data[0]
+    // The period end moved from the subscription to its items in newer API versions; read either.
+    const periodEnd = (item as unknown as { current_period_end?: number } | undefined)?.current_period_end ?? (sub as unknown as { current_period_end?: number }).current_period_end
+    const plan = planForPrice(item?.price.id)
+    await tx
+      .update(subscriptions)
+      .set({ plan, status: sub.status, stripeSubscriptionId: sub.id, priceId: item?.price.id ?? null, currentPeriodEnd: periodEnd ? new Date(periodEnd * 1000) : null, cancelAtPeriodEnd: sub.cancel_at_period_end })
+      .where(eq(subscriptions.userId, row.userId))
+    await audit(tx, { userId: row.userId, actor: 'system', action: 'billing.synced', summary: `Subscription is ${sub.status} on the ${plan} plan.` })
+  })
 }
 
 const HANDLED = new Set(['checkout.session.completed', 'customer.subscription.created', 'customer.subscription.updated', 'customer.subscription.deleted', 'customer.subscription.paused', 'customer.subscription.resumed', 'invoice.paid', 'invoice.payment_failed'])
@@ -98,17 +115,22 @@ export async function handleWebhook(db: Db, rawBody: string, signature: string |
   } catch {
     return 400
   }
-  // The primary key makes a replayed event a no-op.
-  const inserted = await db.insert(billingEvents).values({ id: event.id, type: event.type }).onConflictDoNothing().returning({ id: billingEvents.id })
-  if (inserted.length === 0) return 200
+  // An event is finished only once its marker has processedAt. A marker without it is a delivery that
+  // was cut short (a crash, a timeout, a database error), so this one does the work again.
+  const [marker] = await db
+    .insert(billingEvents)
+    .values({ id: event.id, type: event.type })
+    .onConflictDoUpdate({ target: billingEvents.id, set: { type: event.type } })
+    .returning({ processedAt: billingEvents.processedAt })
+  if (marker?.processedAt) return 200
   if (HANDLED.has(event.type)) {
     const customer = (event.data.object as { customer?: string | { id: string } | null }).customer
     const customerId = typeof customer === 'string' ? customer : customer?.id
     try {
       if (customerId) await syncCustomer(db, customerId)
     } catch {
-      // Forget the event so Stripe's retry processes it; answering 200 here would lose the change.
-      await db.delete(billingEvents).where(eq(billingEvents.id, event.id))
+      // Nothing to undo, and nothing here that can fail: the marker is still unprocessed, so Stripe's
+      // retry does the work. Answering 200 would lose the change.
       return 500
     }
   }
