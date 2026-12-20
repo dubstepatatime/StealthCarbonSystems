@@ -90,8 +90,15 @@ describe('regime', () => {
     expect(quantRegime({ equityScores: [0.5, 0.6], vix: 34 })).toBe('risk_off')
     expect(quantRegime({ equityScores: [-0.6, -0.5], vix: 18 })).toBe('risk_off')
     expect(quantRegime({ equityScores: [0.5, 0.6], vix: 15 })).toBe('risk_on')
-    expect(quantRegime({ equityScores: [0.1], vix: null })).toBe('neutral')
-    expect(quantRegime({ equityScores: [], vix: null })).toBe('neutral')
+    expect(quantRegime({ equityScores: [0.1], vix: 18 })).toBe('neutral')
+  })
+
+  it('fails closed to risk-off when the volatility index or every equity index is missing', () => {
+    expect(quantRegime({ equityScores: [0.5, 0.6], vix: null })).toBe('risk_off')
+    expect(quantRegime({ equityScores: [], vix: 15 })).toBe('risk_off')
+    expect(quantRegime({ equityScores: [], vix: null })).toBe('risk_off')
+    // one missing index among several is not a missing input set
+    expect(quantRegime({ equityScores: [0.5], vix: 15 })).toBe('risk_on')
   })
 
   it('lets the AI move the regime one step at most', () => {
@@ -99,5 +106,10 @@ describe('regime', () => {
     expect(boundRegime('risk_on', 'risk_off')).toBe('neutral')
     expect(boundRegime('neutral', 'risk_on')).toBe('risk_on')
     expect(boundRegime('neutral', null)).toBe('neutral')
+  })
+
+  it('does not let the AI move a locked regime', () => {
+    expect(boundRegime('risk_off', 'risk_on', true)).toBe('risk_off')
+    expect(boundRegime('risk_off', 'neutral', true)).toBe('risk_off')
   })
 })

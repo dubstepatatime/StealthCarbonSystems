@@ -95,22 +95,34 @@ export interface RegimeInputs {
   vix: number | null
 }
 
+/** True when the regime cannot be read from data: the volatility index is absent, or every equity index is. */
+export const regimeInputsMissing = ({ equityScores, vix }: RegimeInputs): boolean => vix === null || equityScores.length === 0
+
 /**
  * Deterministic market regime. Used as-is when the AI desk is unavailable, and
  * as the anchor the desk's regime may differ from by one step at most.
+ *
+ * Fails closed: without the volatility index, or without any equity index,
+ * there is no evidence that conditions are normal, so the answer is the most
+ * cautious regime rather than a normal-looking 'neutral'.
  */
-export function quantRegime({ equityScores, vix }: RegimeInputs): Regime {
-  const equity = equityScores.length ? avg(equityScores) : 0
-  if ((vix !== null && vix >= 30) || equity < -0.4) return 'risk_off'
-  if (equity > 0.25 && (vix === null || vix < 22)) return 'risk_on'
+export function quantRegime(inputs: RegimeInputs): Regime {
+  if (regimeInputsMissing(inputs)) return 'risk_off'
+  const vix = inputs.vix!
+  const equity = avg(inputs.equityScores)
+  if (vix >= 30 || equity < -0.4) return 'risk_off'
+  if (equity > 0.25 && vix < 22) return 'risk_on'
   return 'neutral'
 }
 
 const REGIME_ORDER: Regime[] = ['risk_off', 'neutral', 'risk_on']
 
-/** The AI regime, limited to one step away from the quant regime. */
-export function boundRegime(quant: Regime, ai: Regime | null): Regime {
-  if (!ai) return quant
+/**
+ * The AI regime, limited to one step away from the quant regime. A `locked`
+ * regime (one forced by missing inputs) is not the model's to move at all.
+ */
+export function boundRegime(quant: Regime, ai: Regime | null, locked = false): Regime {
+  if (!ai || locked) return quant
   const q = REGIME_ORDER.indexOf(quant)
   const a = REGIME_ORDER.indexOf(ai)
   return REGIME_ORDER[clamp(a, q - 1, q + 1)]!
