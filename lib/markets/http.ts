@@ -35,6 +35,30 @@ export interface FetchJsonOptions<T> {
   fetchImpl?: typeof fetch
 }
 
+/**
+ * Reads the body chunk by chunk and gives up as soon as more than `maxBytes`
+ * have arrived, so a body with no declared length cannot be buffered without
+ * bound. Returns null when the cap is passed; the rest of the body is dropped.
+ */
+async function readCapped(res: Response, maxBytes: number): Promise<string | null> {
+  if (!res.body) return ''
+  const reader = res.body.getReader()
+  const decoder = new TextDecoder()
+  let received = 0
+  let text = ''
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) return text + decoder.decode()
+    received += value.byteLength
+    if (received > maxBytes) {
+      // Not awaited: the upstream is misbehaving and must not be able to hold us here.
+      void reader.cancel().catch(() => {})
+      return null
+    }
+    text += decoder.decode(value, { stream: true })
+  }
+}
+
 export async function fetchJson<T>(url: string, { schema, headers, timeoutMs = 8_000, fetchImpl = fetch }: FetchJsonOptions<T>): Promise<T> {
   const parsed = new URL(url)
   if (parsed.protocol !== 'https:' || !ALLOWED_HOSTS.has(parsed.hostname)) {
@@ -56,8 +80,14 @@ export async function fetchJson<T>(url: string, { schema, headers, timeoutMs = 8
 
   const declared = Number(res.headers.get('content-length') ?? 0)
   if (declared > MAX_BYTES) throw new UpstreamError(`${parsed.hostname} response too large`, parsed.hostname, res.status)
-  const text = await res.text()
-  if (text.length > MAX_BYTES) throw new UpstreamError(`${parsed.hostname} response too large`, parsed.hostname, res.status)
+  let text: string | null
+  try {
+    text = await readCapped(res, MAX_BYTES)
+  } catch (err) {
+    const reason = err instanceof Error && err.name === 'TimeoutError' ? `timed out after ${timeoutMs}ms` : 'network error'
+    throw new UpstreamError(`${parsed.hostname} ${reason}`, parsed.hostname, res.status)
+  }
+  if (text === null) throw new UpstreamError(`${parsed.hostname} response too large`, parsed.hostname, res.status)
 
   let json: unknown
   try {
