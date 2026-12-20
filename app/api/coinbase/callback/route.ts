@@ -3,7 +3,7 @@ import { NextResponse } from 'next/server'
 import { currentUser } from '@/lib/auth/session'
 import { fetchCoinbaseUserId } from '@/lib/coinbase/api'
 import { saveConnection } from '@/lib/coinbase/connection'
-import { exchangeCode, revoke, unexpectedScopes } from '@/lib/coinbase/oauth'
+import { describeGrant, exchangeCode, revokeGrant, unexpectedScopes } from '@/lib/coinbase/oauth'
 import { getDb } from '@/lib/db/client'
 import { coinbaseConnections, oauthStates } from '@/lib/db/schema'
 import { env } from '@/lib/env'
@@ -30,26 +30,32 @@ export async function GET(request: Request) {
   try {
     const tokens = await exchangeCode(code, open(pending.codeVerifierEnc, `oauth:${user.id}`))
     const extra = unexpectedScopes(tokens.scopes)
-    if (extra.length || !tokens.refreshToken) {
-      // More permission than we asked for (or no way to refresh): refuse the link.
-      await revoke(tokens.accessToken)
-      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: 'Coinbase link refused: unexpected permissions.', metadata: { extra } })
+    // Refuse when Coinbase granted more than we asked for, did not say what it granted (nothing to check), or gave no way to refresh.
+    const refusal = extra.length ? 'unexpected_scopes' : !tokens.scopes.length ? 'scopes_not_stated' : !tokens.refreshToken ? 'not_refreshable' : null
+    if (refusal) {
+      const revoked = await revokeGrant(tokens)
+      const why = { unexpected_scopes: 'unexpected permissions', scopes_not_stated: 'Coinbase did not state which permissions it granted', not_refreshable: 'the link could not be renewed' }[refusal]
+      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: `Coinbase link refused: ${why}.`, metadata: { reason: refusal, extra, revoked } })
       return back('link-refused')
     }
     const coinbaseUserId = await fetchCoinbaseUserId(tokens.accessToken)
     const [taken] = await db.select({ id: coinbaseConnections.id }).from(coinbaseConnections).where(and(eq(coinbaseConnections.coinbaseUserId, coinbaseUserId), ne(coinbaseConnections.userId, user.id)))
     if (taken) {
-      await revoke(tokens.accessToken)
+      await revokeGrant(tokens)
       return back('link-taken')
     }
+    let saved: Awaited<ReturnType<typeof saveConnection>>
     try {
-      await saveConnection(db, user.id, tokens, coinbaseUserId)
+      saved = await saveConnection(db, user.id, tokens, coinbaseUserId)
     } catch {
       // The unique index on the Coinbase account is the real guard; the check above only gives a nicer message.
-      await revoke(tokens.accessToken)
+      await revokeGrant(tokens)
       return back('link-taken')
     }
-    await audit(db, { userId: user.id, actor: 'user', action: 'coinbase.linked', summary: 'Coinbase account linked with trade and read permissions. No withdrawal permission.', metadata: { scopes: tokens.scopes } })
+    // Every scope here passed the check above, so the list is the whole truth about what the token can do.
+    const { previousRevoked } = saved
+    const replaced = previousRevoked === null ? '' : previousRevoked ? ' The previous link was revoked at Coinbase.' : ' Coinbase did not confirm revoking the previous link.'
+    await audit(db, { userId: user.id, actor: 'user', action: 'coinbase.linked', summary: `Coinbase account linked. ${describeGrant(tokens.scopes)}${replaced}`, metadata: { scopes: tokens.scopes, previousRevoked } })
     return back('linked')
   } catch {
     return back('link-failed')
