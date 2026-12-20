@@ -20,7 +20,7 @@ import { audit } from '@/lib/security/audit'
 import { planRebalance, targetWeights, valuePortfolio } from './allocator'
 import { OrderOutcomeUnknownError, type Broker, type PlaceOrderResult } from './broker'
 import type { DeskReport } from './desk'
-import { defaultPolicy, PLATFORM_LIMITS } from './limits'
+import { defaultPolicy, proposalExpiresAt } from './limits'
 import { dec, maxBig, toDecimalString, usd, ZERO, type Big } from './money'
 import { createPaperBroker } from './paper-broker'
 import { applyFill } from './portfolio'
@@ -91,6 +91,8 @@ interface Prepared {
   broker: Broker
   portfolio: AgentPortfolio
   mids: Record<string, Big | undefined>
+  /** Minutes between scheduled runs on the owner's plan, as it is now. */
+  cadenceMinutes: number
 }
 
 /**
@@ -156,7 +158,7 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
     feeRate,
     exchangeAvailable,
   }
-  return { ctx, broker, portfolio, mids }
+  return { ctx, broker, portfolio, mids, cadenceMinutes: plan.minCadenceMinutes }
 }
 
 type Book = typeof ledgers.$inferSelect
@@ -203,6 +205,14 @@ async function markBook(db: Db, agent: Agent, book: Book, equity: Big, cash: Big
   return { dayStartEquityUsd, peakEquityUsd }
 }
 
+/** What became of an order that was sent, and the book afterwards. */
+interface Sent {
+  portfolio: AgentPortfolio
+  status: OrderStatus
+  /** Why it did not trade, when the broker gave a reason. */
+  reason?: string
+}
+
 const STATUS_OF: Record<PlaceOrderResult['status'], OrderStatus> = { filled: 'filled', partially_filled: 'partially_filled', submitted: 'submitted', cancelled: 'cancelled', failed: 'failed' }
 
 /**
@@ -212,7 +222,7 @@ const STATUS_OF: Record<PlaceOrderResult['status'], OrderStatus> = { filled: 'fi
  * here, and reconciling asks about the same order again on every run, so this is what keeps a fill from
  * being booked twice: a crash cannot leave the book changed and the order still unsettled.
  */
-async function record(db: Db, agent: Agent, ledger: Ledger, order: { id: string; productId: string; side: Side }, result: PlaceOrderResult, portfolio: AgentPortfolio): Promise<{ portfolio: AgentPortfolio; status: OrderStatus }> {
+async function record(db: Db, agent: Agent, ledger: Ledger, order: { id: string; productId: string; side: Side }, result: PlaceOrderResult, portfolio: AgentPortfolio): Promise<Sent> {
   let next = portfolio
   const patch: Partial<typeof orders.$inferInsert> = { status: STATUS_OF[result.status], ...(result.exchangeOrderId ? { exchangeOrderId: result.exchangeOrderId } : {}) }
   await db.transaction(async (tx) => {
@@ -229,7 +239,7 @@ async function record(db: Db, agent: Agent, ledger: Ledger, order: { id: string;
     if (!settled) throw new Error('The order is no longer unsettled; nothing was booked.')
     if (fill) await audit(tx, { userId: agent.userId, actor: 'agent', action: 'agent.order.filled', targetType: 'order', targetId: order.id, summary: `${ledger === 'paper' ? 'Paper ' : ''}${order.side === 'BUY' ? 'bought' : 'sold'} ${fill.baseSize.toFixed()} ${order.productId.split('-')[0]} for $${usd(fill.quoteUsd)}.` })
   })
-  return { portfolio: next, status: STATUS_OF[result.status] }
+  return { portfolio: next, status: STATUS_OF[result.status], ...((result.status === 'cancelled' || result.status === 'failed') && { reason: result.reason.slice(0, 300) }) }
 }
 
 /**
@@ -271,10 +281,15 @@ async function reconcile(db: Db, agent: Agent, broker: Broker, now: Date, notDec
   }
 }
 
-/** Send an approved ticket and record the outcome. Returns the portfolio afterwards. */
-async function execute(db: Db, agent: Agent, ledger: Ledger, orderId: string, clientOrderId: string, decision: RiskDecision, broker: Broker, portfolio: AgentPortfolio): Promise<{ portfolio: AgentPortfolio; status: OrderStatus }> {
+/** Write down the approved ticket and mark the order as being sent. The last step before `execute`. */
+async function markSending(db: Db, orderId: string, decision: RiskDecision): Promise<void> {
   const ticket = decision.ticket!
   await db.update(orders).set({ status: 'submitted', submittedAt: new Date(), baseSize: ticket.baseSize, limitPrice: ticket.limitPrice, notionalUsd: ticket.notionalUsd, riskChecks: decision.checks }).where(eq(orders.id, orderId))
+}
+
+/** Send an approved ticket that `markSending` has written down, and record the outcome. Returns the portfolio afterwards. */
+async function execute(db: Db, agent: Agent, ledger: Ledger, orderId: string, clientOrderId: string, decision: RiskDecision, broker: Broker, portfolio: AgentPortfolio): Promise<Sent> {
+  const ticket = decision.ticket!
   let result: PlaceOrderResult
   try {
     result = await broker.placeOrder({ clientOrderId, ticket })
@@ -326,11 +341,18 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
   }
   if (agent.status !== 'active') return finish({ outcome: 'skipped', summary: { note: `Agent is ${agent.status}.` } })
 
+  // Counted outside the try, so a run that fails part-way still reports what it had already done.
+  let approved = 0
+  let rejected = 0
+  let proposed = 0
+  let filled = 0
+  let stopped: AgentRunSummary['stopped']
   try {
     const book = await ensureLedger(db, agent, ledger)
-    const prepared = await prepare(db, agent, ledger, new Date(desk.report.asOf), now)
+    const signalAsOf = new Date(desk.report.asOf)
+    const prepared = await prepare(db, agent, ledger, signalAsOf, now)
     if ('error' in prepared) return finish({ outcome: 'skipped', summary: { note: prepared.error } })
-    const { ctx, broker, mids } = prepared
+    const { ctx, broker, mids, cadenceMinutes } = prepared
     let portfolio = prepared.portfolio
     const equity = ctx.equityUsd
 
@@ -347,13 +369,11 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
     const targets = targetWeights({ convictions, regime: desk.report.regime, policy: agent.policy, currentWeights: valuePortfolio(portfolio, mids).weights })
     const intents = planRebalance({ targets, portfolio, mids, policy: agent.policy })
     const runId = crypto.randomUUID()
-    let approved = 0
-    let rejected = 0
-    let filled = 0
-    let stopped: AgentRunSummary['stopped']
     /** Buys this run that the plan does not cover, and the reason the risk engine gave. */
     let uncoveredBuys = 0
     let buyingOff: string | undefined
+    /** Set once this run has closed the proposals an earlier run left open. */
+    let replacedEarlier = false
 
     for (const intent of intents) {
       // Re-mark after each fill so later checks see the cash and positions as they now are.
@@ -361,6 +381,14 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
       const decision = evaluateIntent(intent, { ...ctx, portfolio, equityUsd: valuation.equityUsd, positionValues: valuation.values })
       const clientOrderId = `sc-${runId}-${intent.productId}-${intent.side}`.slice(0, 120)
       const awaiting = decision.approved && agent.mode === 'approval'
+      if (awaiting && !replacedEarlier) {
+        // An earlier proposal was planned from the same book this run plans from, so approving both would trade twice toward one target.
+        await db
+          .update(orders)
+          .set({ status: 'expired', error: PROPOSAL_REPLACED, completedAt: now })
+          .where(and(eq(orders.agentId, agentId), eq(orders.ledger, ledger), eq(orders.status, 'awaiting_approval')))
+        replacedEarlier = true
+      }
       const [row] = await db
         .insert(orders)
         .values({
@@ -378,7 +406,8 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
           notionalUsd: decision.ticket?.notionalUsd ?? toDecimalString(intent.notionalUsd.round(2)),
           reason: intent.reason,
           riskChecks: decision.checks,
-          expiresAt: awaiting ? new Date(now.getTime() + PLATFORM_LIMITS.approvalTtlMinutes * 60_000) : null,
+          // Open until the agent is next due to run, or until its signal is too old to trade on, whichever comes first.
+          expiresAt: awaiting ? proposalExpiresAt(now, cadenceMinutes, signalAsOf) : null,
           completedAt: decision.approved ? null : now,
         })
         .returning({ id: orders.id })
@@ -393,6 +422,7 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
       }
       approved++
       if (awaiting) {
+        proposed++
         await audit(db, { userId: agent.userId, actor: 'agent', action: 'agent.order.proposed', targetType: 'order', targetId: row!.id, summary: `Proposed: ${intent.side} $${usd(dec(decision.ticket!.notionalUsd))} of ${intent.productId}. Waiting for your approval.` })
         continue
       }
@@ -402,6 +432,7 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
         await db.update(orders).set({ status: 'rejected', error: 'Agent was paused during the run.', completedAt: new Date() }).where(eq(orders.id, row!.id))
         break
       }
+      await markSending(db, row!.id, decision)
       const done = await execute(db, agent, ledger, row!.id, clientOrderId, decision, broker, portfolio)
       portfolio = done.portfolio
       if (done.status === 'submitted') {
@@ -427,53 +458,100 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
       await audit(db, { userId: agent.userId, actor: 'agent', action: 'agent.buying.off', targetType: 'agent', targetId: agentId, summary: told, metadata: { ledger, runId, rejectedBuys: uncoveredBuys, subscriptionActive: ctx.live.subscriptionActive, capitalWithinPlan: ctx.live.capitalWithinPlan, capitalUsd: agent.policy.capitalUsd } })
       notes.push(told)
     }
-    return finish({ outcome: intents.length ? 'ok' : 'no_trades', summary: { regime: desk.report.regime, equityUsd: usd(equity), targets, intents: intents.length, approved, rejected, filled, ...(stopped && { stopped }), ...(notes.length > 0 && { note: notes.join(' ') }) } })
+    return finish({ outcome: intents.length ? 'ok' : 'no_trades', summary: { regime: desk.report.regime, equityUsd: usd(equity), targets, intents: intents.length, approved, rejected, filled, ...(proposed > 0 && { proposed }), ...(stopped && { stopped }), ...(notes.length > 0 && { note: notes.join(' ') }) } })
   } catch (err) {
-    return finish({ outcome: 'error', summary: {}, error: err instanceof Error ? err.message.slice(0, 300) : 'Unknown error' })
+    // An order that filled before the failure is real and stays booked, so the run must not read as if nothing had happened.
+    const note = filled > 0 ? `${filled === 1 ? '1 order' : `${filled} orders`} filled before the failure, and ${filled === 1 ? 'that trade stands' : 'those trades stand'}.` : 'No order was recorded as filled.'
+    return finish({ outcome: 'error', summary: { approved, rejected, filled, ...(proposed > 0 && { proposed }), ...(stopped && { stopped }), note }, error: err instanceof Error ? err.message.slice(0, 300) : 'Unknown error' })
   }
 }
 
+/**
+ * How a decision ended. `filled`, `sent` and `declined` are what the owner asked for; every other code
+ * means the order was not placed, or was placed and did not trade.
+ */
+export type DecisionCode = 'filled' | 'sent' | 'declined' | 'expired' | 'rejected' | 'failed' | 'cancelled' | 'not-waiting'
+
+export interface DecisionOutcome {
+  code: DecisionCode
+  /** One sentence for a person. For an order that was not placed or did not trade, it is the reason stored on the order. */
+  reason: string
+}
+
+const PROPOSAL_EXPIRED = 'This proposal expired before it was approved. The agent looks again on its next run.'
+const PROPOSAL_REPLACED = 'Replaced by a newer proposal.'
+const NOT_SENT = 'Not sent: the order could not be checked before sending. The agent looks again on its next run.'
+
+/** An approved order that passed every check again, and what sending it needs. */
+interface ReadyToSend {
+  agent: Agent
+  decision: RiskDecision
+  broker: Broker
+  portfolio: AgentPortfolio
+}
+
 /** Approve or decline an order that is waiting. Approval re-runs every risk check against current prices first. */
-export async function decideOrder(db: Db, userId: string, orderId: string, approve: boolean, now = new Date()): Promise<string> {
+export async function decideOrder(db: Db, userId: string, orderId: string, approve: boolean, now = new Date()): Promise<DecisionOutcome> {
   // Claim it atomically so a double click cannot send it twice.
   const [order] = await db
     .update(orders)
-    .set({ status: approve ? 'submitted' : 'rejected', completedAt: approve ? null : now })
+    .set(approve ? { status: 'submitted', completedAt: null } : { status: 'rejected', error: 'Declined by you.', completedAt: now })
     .where(and(eq(orders.id, orderId), eq(orders.userId, userId), eq(orders.status, 'awaiting_approval')))
     .returning()
-  if (!order) return 'That order is no longer waiting.'
-  if (!approve) {
+  if (!order || !approve) {
+    // Whatever was decided, the owner's proposals that ran out of time stop being listed as waiting now, not at the next cron.
+    await expireProposals(db, now, userId)
+    if (!order) return { code: 'not-waiting', reason: 'That order is no longer waiting.' }
     await audit(db, { userId, actor: 'user', action: 'agent.order.declined', targetType: 'order', targetId: orderId, summary: `Declined ${order.side} ${order.productId}.` })
-    return 'Order declined.'
+    return { code: 'declined', reason: 'Order declined.' }
   }
-  const fail = async (status: OrderStatus, message: string) => {
-    await db.update(orders).set({ status, error: message, completedAt: now }).where(eq(orders.id, orderId))
-    return message
+  /** Close the claimed order without sending it, and keep the reason on it, where the desk shows it. */
+  const fail = async (status: 'expired' | 'rejected' | 'failed', reason: string): Promise<DecisionOutcome> => {
+    await db.update(orders).set({ status, error: reason, completedAt: now }).where(eq(orders.id, orderId))
+    return { code: status, reason }
   }
-  if (order.expiresAt && order.expiresAt < now) return fail('expired', 'That proposal expired. The agent will look again on its next run.')
-  const [agent] = await db.select().from(agents).where(and(eq(agents.id, order.agentId), eq(agents.userId, userId)))
-  if (!agent) return fail('failed', 'Agent not found.')
-  const prepared = await prepare(db, agent, order.ledger, order.createdAt, now, orderId)
-  if ('error' in prepared) return fail('failed', prepared.error)
-  // Circuit breakers apply to approvals too: losses since the proposal may have crossed a limit.
-  const [book] = await db.select().from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, order.ledger)))
-  // The book is marked exactly as a run marks it, so an approval sees the same day start and the same rebase after a resume.
-  const halt = book ? checkHalts({ equityUsd: prepared.ctx.equityUsd, ...(await markBook(db, agent, book, prepared.ctx.equityUsd, prepared.portfolio.cashUsd, now)), policy: agent.policy }) : null
-  if (halt && order.side === 'BUY') {
-    await db.update(agents).set({ status: 'halted', haltReason: halt }).where(eq(agents.id, agent.id))
-    await audit(db, { userId, actor: 'agent', action: 'agent.halted', targetType: 'agent', targetId: agent.id, summary: HALT_MESSAGES[halt] })
-    return fail('rejected', HALT_MESSAGES[halt])
+  /** Everything between the claim and the send. A refusal closes the order here; an order that passes comes back ready to send. */
+  const check = async (): Promise<DecisionOutcome | ReadyToSend> => {
+    await expireProposals(db, now, userId)
+    if (order.expiresAt && order.expiresAt <= now) return fail('expired', PROPOSAL_EXPIRED)
+    const [agent] = await db.select().from(agents).where(and(eq(agents.id, order.agentId), eq(agents.userId, userId)))
+    if (!agent) return fail('failed', 'Agent not found.')
+    const prepared = await prepare(db, agent, order.ledger, order.createdAt, now, orderId)
+    if ('error' in prepared) return fail('failed', prepared.error)
+    // Circuit breakers apply to approvals too: losses since the proposal may have crossed a limit.
+    const [book] = await db.select().from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, order.ledger)))
+    // The book is marked exactly as a run marks it, so an approval sees the same day start and the same rebase after a resume.
+    const halt = book ? checkHalts({ equityUsd: prepared.ctx.equityUsd, ...(await markBook(db, agent, book, prepared.ctx.equityUsd, prepared.portfolio.cashUsd, now)), policy: agent.policy }) : null
+    if (halt && order.side === 'BUY') {
+      await db.update(agents).set({ status: 'halted', haltReason: halt }).where(eq(agents.id, agent.id))
+      await audit(db, { userId, actor: 'agent', action: 'agent.halted', targetType: 'agent', targetId: agent.id, summary: HALT_MESSAGES[halt] })
+      return fail('rejected', HALT_MESSAGES[halt])
+    }
+    // A full exit is re-checked as a full exit: it sells the whole position and only has to clear the exchange minimum.
+    const intent: TradeIntent = { productId: order.productId, side: order.side, notionalUsd: dec(order.notionalUsd), closePosition: order.closePosition, reason: order.reason, targetWeight: 0, currentWeight: 0 }
+    const decision = evaluateIntent(intent, prepared.ctx)
+    if (!decision.approved) {
+      await db.update(orders).set({ riskChecks: decision.checks }).where(eq(orders.id, orderId))
+      return fail('rejected', decision.checks.find((c) => c.outcome === 'fail')?.message ?? 'The order no longer passes the risk checks.')
+    }
+    await audit(db, { userId, actor: 'user', action: 'agent.order.approved', targetType: 'order', targetId: orderId, summary: `Approved ${order.side} ${order.productId}.` })
+    await markSending(db, orderId, decision)
+    return { agent, decision, broker: prepared.broker, portfolio: prepared.portfolio }
   }
-  // A full exit is re-checked as a full exit: it sells the whole position and only has to clear the exchange minimum.
-  const intent: TradeIntent = { productId: order.productId, side: order.side, notionalUsd: dec(order.notionalUsd), closePosition: order.closePosition, reason: order.reason, targetWeight: 0, currentWeight: 0 }
-  const decision = evaluateIntent(intent, prepared.ctx)
-  if (!decision.approved) {
-    await db.update(orders).set({ riskChecks: decision.checks }).where(eq(orders.id, orderId))
-    return fail('rejected', decision.checks.find((c) => c.outcome === 'fail')?.message ?? 'The order no longer passes the risk checks.')
+  let ready: DecisionOutcome | ReadyToSend
+  try {
+    ready = await check()
+  } catch {
+    // Claimed as `submitted` but never sent. Left so, it would pass for an order whose outcome is unknown and block every later live order.
+    return fail('failed', NOT_SENT)
   }
-  await audit(db, { userId, actor: 'user', action: 'agent.order.approved', targetType: 'order', targetId: orderId, summary: `Approved ${order.side} ${order.productId}.` })
-  const done = await execute(db, agent, order.ledger, orderId, order.clientOrderId, decision, prepared.broker, prepared.portfolio)
-  return done.status === 'filled' || done.status === 'partially_filled' ? 'Order filled.' : done.status === 'submitted' ? 'Order sent.' : 'The order did not trade inside its price limit.'
+  if ('code' in ready) return ready
+  const done = await execute(db, ready.agent, order.ledger, orderId, order.clientOrderId, ready.decision, ready.broker, ready.portfolio)
+  if (done.status === 'filled') return { code: 'filled', reason: 'Order filled.' }
+  if (done.status === 'partially_filled') return { code: 'filled', reason: 'Order partly filled. The rest was cancelled.' }
+  if (done.status === 'submitted') return { code: 'sent', reason: 'Order sent. Its outcome is not known yet.' }
+  // Sent and settled without trading. The broker's reason is already on the order.
+  return { code: done.status === 'failed' ? 'failed' : 'cancelled', reason: done.reason ?? 'The order did not trade inside its price limit.' }
 }
 
 /**
@@ -501,7 +579,13 @@ export async function claimDueAgents(db: Db, limit: number, now = new Date()): P
   return claimed
 }
 
-/** Expire stale proposals. */
-export async function expireProposals(db: Db, now = new Date()): Promise<void> {
-  await db.update(orders).set({ status: 'expired', completedAt: now }).where(and(eq(orders.status, 'awaiting_approval'), lt(orders.expiresAt, now)))
+/**
+ * Expire proposals that ran out of time, with the reason kept on each: everyone's when the scheduler
+ * calls, one owner's when their desk is loaded or they decide an order.
+ */
+export async function expireProposals(db: Db, now = new Date(), userId?: string): Promise<void> {
+  await db
+    .update(orders)
+    .set({ status: 'expired', error: PROPOSAL_EXPIRED, completedAt: now })
+    .where(and(eq(orders.status, 'awaiting_approval'), lte(orders.expiresAt, now), userId ? eq(orders.userId, userId) : undefined))
 }

@@ -201,7 +201,8 @@ export async function createCoinbaseBroker(db: Db, userId: string): Promise<Brok
         portfolioId = (await fetchBalances(token)).portfolioId
       } catch (err) {
         await flagIfUnauthorized(err)
-        return { status: 'failed', reason: `Not sent: ${reasonOf(err)}` }
+        // The reason is kept on the order and shown on the desk, so it is a fixed sentence, never the error's own text.
+        return { status: 'failed', reason: err instanceof CoinbaseAuthError ? 'Not sent: the Coinbase link needs to be renewed.' : 'Not sent: Coinbase could not be reached.' }
       }
       if (!portfolioId) return { status: 'failed', reason: 'No USD spot portfolio is shared with this app.' }
       // An immediate-or-cancel limit order: it trades inside the price collar right now or not at all.
@@ -222,7 +223,8 @@ export async function createCoinbaseBroker(db: Db, userId: string): Promise<Brok
         // A timeout, a dropped connection, 429, 5xx or an unreadable answer: the order may be on the book.
         throw new OrderOutcomeUnknownError(reasonOf(err))
       }
-      if (!created.success) return { status: 'failed', reason: created.error_response?.message || created.error_response?.new_order_failure_reason || created.error_response?.error || 'Order refused.' }
+      // Coinbase's own wording is not shown on the desk; the refusal is.
+      if (!created.success) return { status: 'failed', reason: 'Coinbase refused the order.' }
       const ok = created.success_response
       if (!ok) throw new OrderOutcomeUnknownError('Coinbase reported success without an order id')
       // A replayed client order id returns the original order: make sure it is the one we meant.

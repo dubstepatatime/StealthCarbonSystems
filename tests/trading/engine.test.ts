@@ -107,7 +107,7 @@ describe('agent engine', () => {
 
     const [order] = await db.insert(orders).values({ agentId: agent.id, userId: owner, ledger: 'paper', clientOrderId: 'await-1', productId: 'BTC-USD', side: 'BUY', status: 'awaiting_approval', notionalUsd: '50', reason: 'test', riskChecks: [] }).returning()
     const intruder = await seedUser(db, 'u_intruder')
-    expect(await decideOrder(db, intruder, order!.id, true)).toBe('That order is no longer waiting.')
+    expect(await decideOrder(db, intruder, order!.id, true)).toEqual({ code: 'not-waiting', reason: 'That order is no longer waiting.' })
     expect((await db.select().from(orders).where(eq(orders.id, order!.id)))[0]!.status).toBe('awaiting_approval')
     expect(placed.length).toBe(before)
   })

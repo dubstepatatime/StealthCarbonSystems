@@ -136,7 +136,8 @@ describe('an order that was never sent', () => {
     expect(first).toMatchObject({ outcome: 'ok', summary: { approved: 1, filled: 0 } })
     expect(created()).toHaveLength(0)
     const [refused] = await ordersOf(agentId)
-    expect(refused).toMatchObject({ status: 'failed', exchangeOrderId: null, error: 'Not sent: Coinbase answered 503' })
+    // The reason is shown on the desk, so it is a fixed sentence and not the error's own text.
+    expect(refused).toMatchObject({ status: 'failed', exchangeOrderId: null, error: 'Not sent: Coinbase could not be reached.' })
     expect(refused!.completedAt).not.toBeNull()
 
     const second = await runAgentTick(db, agentId, desk({ 'BTC-USD': 1 }), 'scheduled')
@@ -150,7 +151,16 @@ describe('an order that was never sent', () => {
     const broker = (await createCoinbaseBroker(db, userId))!
     exchange.accounts = () => timedOut()
 
-    expect(await broker.placeOrder(buyBtc())).toEqual({ status: 'failed', reason: 'Not sent: The operation was aborted due to timeout' })
+    expect(await broker.placeOrder(buyBtc())).toEqual({ status: 'failed', reason: 'Not sent: Coinbase could not be reached.' })
+    expect(created()).toHaveLength(0)
+  })
+
+  it('is failed, with a sentence that asks for a new link, when the balance read is unauthorized', async () => {
+    const { userId } = await liveAgent('u_balance_401')
+    const broker = (await createCoinbaseBroker(db, userId))!
+    exchange.accounts = () => ({ status: 401 })
+
+    expect(await broker.placeOrder(buyBtc())).toEqual({ status: 'failed', reason: 'Not sent: the Coinbase link needs to be renewed.' })
     expect(created()).toHaveLength(0)
   })
 
@@ -185,6 +195,14 @@ describe('an order the exchange definitely refused', () => {
     exchange.create = () => ({ status })
 
     expect(await broker.placeOrder(buyBtc())).toEqual({ status: 'failed', reason: `Coinbase refused the order (HTTP ${status}).` })
+  })
+
+  it('is failed when Coinbase answers the create request with a refusal, and keeps none of Coinbase\'s own wording', async () => {
+    const { userId } = await liveAgent('u_create_refused')
+    const broker = (await createCoinbaseBroker(db, userId))!
+    exchange.create = () => ({ body: { success: false, error_response: { error: 'INSUFFICIENT_FUND', message: 'Insufficient balance in source account', new_order_failure_reason: 'INSUFFICIENT_FUND' } } })
+
+    expect(await broker.placeOrder(buyBtc())).toEqual({ status: 'failed', reason: 'Coinbase refused the order.' })
   })
 })
 

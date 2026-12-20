@@ -253,6 +253,8 @@ export interface AgentRunSummary {
   approved?: number
   rejected?: number
   filled?: number
+  /** Orders the run left waiting for the owner's approval. */
+  proposed?: number
   /** Set when the run ended before every intent was handled, and why. */
   stopped?: 'order_outcome_unknown'
   note?: string

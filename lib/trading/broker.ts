@@ -28,7 +28,10 @@ export type PlaceOrderResult =
   | { status: 'partially_filled'; exchangeOrderId: string; fill: Fill }
   /** Accepted by the exchange; the fill is not known yet and must be reconciled. */
   | { status: 'submitted'; exchangeOrderId: string }
-  /** The order did not trade (an immediate-or-cancel order that found no price inside the collar). */
+  /**
+   * The order did not trade (an immediate-or-cancel order that found no price inside the collar).
+   * `reason` here and on `failed` is kept on the order and shown to its owner: a fixed sentence, never an error's or the exchange's own text.
+   */
   | { status: 'cancelled'; exchangeOrderId: string | null; reason: string }
   /**
    * Nothing happened: the order was never sent, or the exchange refused it. Safe to plan again.

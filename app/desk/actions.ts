@@ -25,10 +25,15 @@ import { saveAgentSettings, setAgentStatus } from '@/lib/trading/controls'
 import { getDeskReport } from '@/lib/trading/desk'
 import { acquireLease, decideOrder, ensureAgent, releaseLease, runAgentTick } from '@/lib/trading/engine'
 import { defaultPolicy, parseRiskPolicy, PolicyError, RISK_PROFILES } from '@/lib/trading/limits'
+import { decisionMessage, runMessageCode } from '@/lib/trading/reporting'
 
 const RISK_DISCLOSURE_VERSION = '2026-11'
 
-const done = (code: string): never => redirect(`/desk?msg=${code}`)
+/**
+ * Back to the desk with a fixed message code. `orderId` is the validated id of an order the user just
+ * decided: the page reads the reason stored on that order, and shows nothing taken from the query string.
+ */
+const done = (code: string, orderId?: string): never => redirect(`/desk?msg=${code}${orderId ? `&order=${orderId}` : ''}`)
 
 async function context() {
   const user = await requireUser()
@@ -93,20 +98,20 @@ export async function runNow() {
   if (!desk) done('no-data')
   if (!(await acquireLease(db, agent.id))) done('busy')
   const result = await runAgentTick(db, agent.id, desk!, 'manual') // releases the lease when it finishes; the schedule stays as it was
-  done(result.outcome === 'error' ? 'run-error' : result.outcome === 'halted' ? 'halted' : 'ran')
+  // Traded, proposed, nothing to do, skipped, halted and failed each get their own message; the reason for a skip or a failure is the run's stored note, which the desk shows.
+  done(runMessageCode(result))
 }
 
 export async function decide(formData: FormData) {
   const { user, db, agent } = await context()
   const input = z.object({ orderId: z.string().uuid(), approve: z.enum(['yes', 'no']) }).safeParse(Object.fromEntries(formData))
   if (!input.success) done('invalid')
+  const { orderId, approve } = input.data!
   if (!(await acquireLease(db, agent.id))) done('busy')
-  try {
-    await decideOrder(db, user.id, input.data!.orderId, input.data!.approve === 'yes')
-  } finally {
-    await releaseLease(db, agent.id)
-  }
-  done('decided')
+  const outcome = await decideOrder(db, user.id, orderId, approve === 'yes').finally(() => releaseLease(db, agent.id))
+  // Each outcome has its own fixed message. Only filled, sent and declined read as a success.
+  const to = decisionMessage(outcome.code, orderId)
+  done(to.msg, to.order)
 }
 
 export async function linkCoinbase() {

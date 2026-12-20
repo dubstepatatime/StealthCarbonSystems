@@ -43,9 +43,17 @@ export const PLATFORM_LIMITS = {
   volatilityHaltPct: 20,
   /** A bid/ask spread wider than this means the quote is not trustworthy. */
   maxSpreadBps: 150,
-  /** An order awaiting approval expires after this long. */
-  approvalTtlMinutes: 30,
 } as const
+
+/**
+ * When an order awaiting approval stops being open: one cadence of the owner's plan after it was proposed
+ * (about when the agent runs again), and never later than its signal may be traded on. The signal is
+ * the desk report the run used, which can already be hours old when the run starts; an approval checks
+ * freshness from the order's creation, so this cap is what keeps it from acting on an older signal.
+ */
+export function proposalExpiresAt(now: Date, cadenceMinutes: number, signalAsOf: Date): Date {
+  return new Date(Math.min(now.getTime() + cadenceMinutes * 60_000, signalAsOf.getTime() + PLATFORM_LIMITS.maxSignalAgeHours * 3_600_000))
+}
 
 const decimalString = (label: string) =>
   z

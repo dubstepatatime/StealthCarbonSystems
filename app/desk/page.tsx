@@ -1,4 +1,5 @@
 import { and, desc, eq } from 'drizzle-orm'
+import { z } from 'zod'
 import { TwoFactorSetup } from '@/components/two-factor'
 import { requireUser } from '@/lib/auth/session'
 import { effectivePlan, PLANS } from '@/lib/billing/plans'
@@ -9,23 +10,52 @@ import { env } from '@/lib/env'
 import { CARET, direction, formatDateTime, formatPrice, formatUsd } from '@/lib/format'
 import { getMarketSnapshot } from '@/lib/markets/service'
 import { getDeskReport } from '@/lib/trading/desk'
-import { ensureAgent, loadPortfolio, platformHalted } from '@/lib/trading/engine'
+import { ensureAgent, loadPortfolio, platformHalted, type DecisionCode } from '@/lib/trading/engine'
 import { RISK_PROFILES } from '@/lib/trading/limits'
+import { lastRunLine, latestRun, orderReason, ownOrder, waitingProposals, type RunMessageCode } from '@/lib/trading/reporting'
 import { HALT_MESSAGES } from '@/lib/trading/risk'
 import type { HaltReason } from '@/lib/trading/types'
 import { decide, linkCoinbase, manageBilling, runNow, saveSettings, setStatus, signOut, subscribe, unlinkCoinbase } from './actions'
 
 export const metadata = { title: 'Desk — Agentic Trading Desk', robots: { index: false } }
 
+type Message = [string, 'ok' | 'error']
+
+/** What "Run now" reports. A run reads as traded only when an order filled; why a run was skipped or failed is its note, on the "Last run" line. */
+const RUN_MESSAGES: Record<RunMessageCode, Message> = {
+  'ran-traded': ['Run finished. Orders were filled; see Orders below.', 'ok'],
+  'ran-proposed': ['Run finished. The agent has proposals waiting for your approval.', 'ok'],
+  'ran-no-trades': ['Run finished. Nothing was traded.', 'ok'],
+  'run-unsettled': ['The run stopped early: an order was sent and its outcome is not known yet.', 'error'],
+  'run-skipped': ['The run was skipped. Nothing was traded.', 'error'],
+  halted: ['A circuit breaker stopped the agent.', 'error'],
+  'run-error': ['The run failed. No order was recorded as filled.', 'error'],
+  'run-error-partial': ['The run failed part-way. Orders that had already filled stand; see Orders below.', 'error'],
+}
+
+/** What a decision on a proposal reports. Only an order that traded, was sent, or was declined as asked reads as a success. */
+const DECISION_MESSAGES: Record<`decide-${DecisionCode}`, Message> = {
+  'decide-filled': ['Approved. The order traded.', 'ok'],
+  'decide-sent': ['Approved and sent. The exchange has not confirmed the outcome yet; the next run settles it.', 'ok'],
+  'decide-declined': ['Declined. Nothing was sent.', 'ok'],
+  'decide-expired': ['That proposal had expired, so nothing was sent. The agent looks again on its next run.', 'error'],
+  'decide-rejected': ['Not sent: the order no longer passes the risk checks.', 'error'],
+  'decide-failed': ['The order could not be placed.', 'error'],
+  'decide-cancelled': ['The order was sent but did not trade.', 'error'],
+  'decide-not-waiting': ['That order is no longer waiting for a decision.', 'error'],
+}
+
 /** Fixed messages for action outcomes. The query string only ever selects one of these. */
-const MESSAGES: Record<string, [string, 'ok' | 'error']> = {
-  saved: ['Settings saved.', 'ok'], paused: ['Agent paused. No new orders will be placed.', 'ok'], resumed: ['Agent resumed.', 'ok'], ran: ['Run finished. See activity below.', 'ok'],
-  decided: ['Decision recorded.', 'ok'], linked: ['Coinbase linked.', 'ok'], unlinked: ['Coinbase unlinked and tokens deleted.', 'ok'], '2fa-on': ['Two-factor authentication is on.', 'ok'],
-  halted: ['A circuit breaker stopped the agent.', 'error'], busy: ['The agent is busy with a run. Try again in a moment.', 'error'], invalid: ['That input was not valid.', 'error'], slow: ['Too many requests. Wait a minute and try again.', 'error'],
+const MESSAGES: Record<string, Message> = {
+  ...RUN_MESSAGES,
+  ...DECISION_MESSAGES,
+  saved: ['Settings saved.', 'ok'], paused: ['Agent paused. No new orders will be placed.', 'ok'], resumed: ['Agent resumed.', 'ok'],
+  linked: ['Coinbase linked.', 'ok'], unlinked: ['Coinbase unlinked and tokens deleted.', 'ok'], '2fa-on': ['Two-factor authentication is on.', 'ok'],
+  busy: ['The agent is busy with a run. Try again in a moment.', 'error'], invalid: ['That input was not valid.', 'error'], slow: ['Too many requests. Wait a minute and try again.', 'error'],
   capital: ['That capital amount is outside what your plan allows.', 'error'], 'capital-in-use': ['You cannot remove capital that is invested. Reduce positions first.', 'error'],
   reauth: ['For this change, sign out and sign in again first.', 'error'], 'need-plan': ['Live trading needs a Pilot or Desk subscription.', 'error'], 'need-link': ['Live trading needs a Coinbase link with trade permission.', 'error'],
   'need-2fa': ['Turn on two-factor authentication before trading live.', 'error'], 'need-ack': ['Tick the risk acknowledgement to trade live.', 'error'], 'not-active': ['Resume the agent before running it.', 'error'],
-  'no-data': ['Market data is unavailable right now.', 'error'], 'run-error': ['The run failed. Nothing was traded.', 'error'], 'coinbase-off': ['Coinbase linking is not configured on this deployment yet.', 'error'],
+  'no-data': ['Market data is unavailable right now.', 'error'], 'coinbase-off': ['Coinbase linking is not configured on this deployment yet.', 'error'],
   'billing-off': ['Billing is not configured on this deployment yet.', 'error'], 'link-failed': ['The Coinbase link did not complete. Try again.', 'error'], 'link-refused': ['Link refused: Coinbase granted permissions this app does not accept.', 'error'],
   'link-taken': ['That Coinbase account is linked to another user.', 'error'], 'billing-success': ['Thanks. Your plan updates as soon as the payment is confirmed.', 'ok'],
 }
@@ -35,7 +65,7 @@ const Tag = ({ color, children }: { color: string; children: React.ReactNode }) 
 )
 const WORD_COLOR = { BULLISH: 'teal', BEARISH: 'red', NEUTRAL: 'gray' } as const
 
-export default async function DeskPage({ searchParams }: { searchParams: Promise<{ msg?: string; billing?: string }> }) {
+export default async function DeskPage({ searchParams }: { searchParams: Promise<{ msg?: string; billing?: string; order?: string }> }) {
   const user = await requireUser()
   const db = await getDb()
   const params = await searchParams
@@ -43,7 +73,11 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
 
   const agent = await ensureAgent(db, user.id)
   const ledger = agent.mode === 'paper' ? 'paper' : 'live'
-  const [[sub], link, halted, portfolio, snapshot, desk, recent, activity] = await Promise.all([
+  // First, so a proposal that ran out of time already reads "expired" in the order list loaded below.
+  const pending = await waitingProposals(db, user.id, agent.id)
+  // A decision names its order so the reason stored on it can be shown. The id only selects one of this user's own rows; nothing from the query string is displayed.
+  const decidedId = z.string().uuid().safeParse(params.order)
+  const [[sub], link, halted, portfolio, snapshot, desk, recent, activity, lastRun, decided] = await Promise.all([
     db.select().from(subscriptions).where(eq(subscriptions.userId, user.id)),
     getConnectionView(db, user.id),
     platformHalted(db),
@@ -52,12 +86,14 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
     getDeskReport(db).catch(() => null),
     db.select().from(orders).where(and(eq(orders.userId, user.id), eq(orders.agentId, agent.id))).orderBy(desc(orders.createdAt)).limit(12),
     db.select().from(auditEvents).where(eq(auditEvents.userId, user.id)).orderBy(desc(auditEvents.at)).limit(15),
+    latestRun(db, agent.id),
+    decidedId.success ? ownOrder(db, user.id, decidedId.data) : undefined,
   ])
+  const decidedWhy = decided && message?.[1] === 'error' && params.msg?.startsWith('decide-') ? orderReason(decided) : null
   const plan = effectivePlan(sub)
   const prices = new Map([...(snapshot?.segments.crypto ?? []), ...(snapshot?.segments.metals ?? [])].map((q) => [q.symbol, q.price]))
   const held = Object.entries(portfolio.positions).map(([id, p]) => ({ id, qty: p.qty.toFixed(), cost: Number(p.costUsd.toFixed(2)), value: prices.get(id) != null ? Number(p.qty.toFixed()) * prices.get(id)! : null }))
   const equity = Number(portfolio.cashUsd.toFixed(2)) + held.reduce((sum, h) => sum + (h.value ?? 0), 0)
-  const pending = recent.filter((o) => o.status === 'awaiting_approval')
   const liveReady = plan.liveTrading && link.canTrade && user.twoFactorEnabled
 
   return (
@@ -72,7 +108,8 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
             {halted && <Tag color="red">platform trading stopped</Tag>}
           </div>
           {agent.status === 'halted' && <p className="sc-note sc-note--error">{HALT_MESSAGES[agent.haltReason as HaltReason] ?? 'The agent is halted.'}</p>}
-          {message && <p className={`sc-note sc-note--${message[1]}`} role="status">{message[0]}</p>}
+          {message && <p className={`sc-note sc-note--${message[1]}`} role="status">{message[0]}{decidedWhy ? ` ${decidedWhy}` : ''}</p>}
+          {lastRun && <p className="sc-hero__run">{lastRunLine(lastRun)}</p>}
           <div className="sc-actions">
             <form action={setStatus}>
               <input type="hidden" name="to" value={agent.status === 'active' ? 'paused' : 'active'} />
@@ -88,12 +125,13 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
         <section className="sc-section">
           <div className="sc-wrap">
             <h2 className="sc-h2">Waiting for you</h2>
-            <p className="sc-intro">Each proposal is re-checked against current prices and your limits when you approve it.</p>
+            <p className="sc-intro">Each proposal is re-checked against current prices and your limits when you approve it. A proposal stays open until the agent is next due to run, or until its signal is too old to trade on, whichever comes first.</p>
             <div className="sc-grid">
               {pending.map((o) => (
                 <div key={o.id} className="sc-tile">
                   <p className="sc-tile__title">{o.side === 'BUY' ? 'Buy' : 'Sell'} {formatUsd(o.notionalUsd)} of {o.productId}</p>
                   <p className="sc-body">{o.reason} Limit {o.limitPrice ? formatPrice(Number(o.limitPrice)) : '—'}.</p>
+                  {o.expiresAt && <p className="sc-tile__desc">Open until {formatDateTime(o.expiresAt)}.</p>}
                   <form action={decide} className="sc-inline">
                     <input type="hidden" name="orderId" value={o.id} />
                     <button className="cds--btn cds--btn--primary cds--btn--sm" name="approve" value="yes">Approve</button>
@@ -219,12 +257,16 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
             <h2 className="sc-tile__title">Orders</h2>
             <div>
               {recent.length === 0 && <p className="sc-body">No orders yet. The agent trades only when a position is far enough from its target.</p>}
-              {recent.map((o) => (
-                <div key={o.id} className="sc-row">
-                  <span><span className="sc-row__name">{o.side === 'BUY' ? 'Buy' : 'Sell'} {o.productId}</span><span className="sc-row__symbol">{formatDateTime(o.createdAt)}</span></span>
-                  <span className="sc-figs"><span className="sc-fig">{formatUsd(o.notionalUsd)}</span><Tag color={o.status === 'filled' ? 'green' : o.status === 'rejected' || o.status === 'failed' ? 'red' : 'cool-gray'}>{o.status.replace(/_/g, ' ')}</Tag></span>
-                </div>
-              ))}
+              {recent.map((o) => {
+                // Why it did not trade, from the order itself: its stored error, or the first risk check it failed.
+                const why = orderReason(o)
+                return (
+                  <div key={o.id} className="sc-row">
+                    <span><span className="sc-row__name">{o.side === 'BUY' ? 'Buy' : 'Sell'} {o.productId}</span><span className="sc-row__symbol">{formatDateTime(o.createdAt)}</span>{why && <span className="sc-row__why">{why}</span>}</span>
+                    <span className="sc-figs"><span className="sc-fig">{formatUsd(o.notionalUsd)}</span><Tag color={o.status === 'filled' ? 'green' : o.status === 'rejected' || o.status === 'failed' ? 'red' : 'cool-gray'}>{o.status.replace(/_/g, ' ')}</Tag></span>
+                  </div>
+                )
+              })}
             </div>
           </div>
           <div className="sc-tile">
