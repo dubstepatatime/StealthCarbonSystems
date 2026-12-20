@@ -1,9 +1,12 @@
 /**
- * What the desk shows about money, plans and modes. Pure: the page loads the rows and the prices, and
- * these functions decide what to say. Every string returned here is rendered as text.
+ * What the desk shows about money, plans and modes, the desk report's gaps, and the Coinbase link. Pure:
+ * the page loads the rows and the prices, and these functions decide what to say. Every string returned
+ * here is rendered as text.
  */
 import { effectivePlan, type PlanId } from '@/lib/billing/plans'
+import type { ConnectionView } from '@/lib/coinbase/connection'
 import { formatDateTime, formatUsd } from '@/lib/format'
+import { instrumentById, instrumentBySymbol } from '@/lib/markets/instruments'
 import { dec } from './money'
 import { buyingBlockedBy } from './risk'
 import type { AgentMode, AgentPortfolio, Ledger } from './types'
@@ -80,4 +83,35 @@ export function modeOptions(current: AgentMode, liveReady: boolean): { value: Ag
 /** The line under an order: when it was made, and which book it belongs to. */
 export function orderMeta(order: { createdAt: Date; ledger: Ledger }): string {
   return `${formatDateTime(order.createdAt)} · ${order.ledger === 'live' ? 'live' : 'paper'}`
+}
+
+/** A missing input by its display name: an instrument id ('vix') or a product id ('BTC-USD'), else as stored. */
+const inputName = (id: string) => instrumentById(id)?.name ?? instrumentBySymbol(id)?.name ?? id
+
+/**
+ * Which market data the desk report was built without, or null when it had everything. `regimeHeld` is
+ * the report's own (getDeskReport): the volatility index, or every equity index, was missing, so the
+ * regime is held at risk-off. Some equity indices or a product missing do not hold it, and the line does
+ * not say they do.
+ */
+export function missingDataLine(missingInputs: readonly string[], regimeHeld: boolean): string | null {
+  if (missingInputs.length === 0) return null
+  const line = `Market data was unavailable when this report was built: ${missingInputs.map(inputName).join(', ')}.`
+  return regimeHeld ? `${line} Without the volatility index or the equity indices, the agent is held to the most cautious regime (risk-off).` : line
+}
+
+/** What the desk says when the AI analyst took no part in the report. Fixed: the stored reason is never shown. */
+export function analystLine(analystUsed: boolean): string | null {
+  return analystUsed ? null : 'Rules only: the AI analyst was not available for this report.'
+}
+
+/**
+ * The Coinbase tile's status. A link whose stored token can no longer be read has not expired at
+ * Coinbase: it needs linking again, and says so.
+ */
+export function linkStatus(link: Pick<ConnectionView, 'linked' | 'needsReauth' | 'renewal'>): { label: string; color: 'green' | 'cool-gray'; note: string | null } {
+  if (!link.linked) return { label: 'Not linked', color: 'cool-gray', note: null }
+  if (link.renewal === 'undecryptable') return { label: 'Needs renewing', color: 'cool-gray', note: 'Link needs renewing: link Coinbase again.' }
+  if (link.needsReauth) return { label: 'Link expired', color: 'cool-gray', note: null }
+  return { label: 'Linked', color: 'green', note: null }
 }

@@ -245,5 +245,53 @@ describe('getDeskReport', () => {
     fake.model = modelSays('risk_on')
     const tilted = await getDeskReport(db)
     expect((await rows())[0]).toMatchObject({ id: tilted.id, source: 'ai+quant', error: null })
+    // what the desk is told: whether the analyst took part, never why not
+    expect([skipped.analystUsed, failed.analystUsed, tilted.analystUsed]).toEqual([false, false, true])
+    expect(JSON.stringify(failed)).not.toContain('gateway said no')
+  })
+
+  it('says whether the AI analyst took part in a stored report, and never why not (gap-09)', async () => {
+    const cases = [
+      { source: 'quant', error: 'AI analyst failed: Error: the provider said something', analystUsed: false },
+      { source: 'ai+quant', error: null, analystUsed: true },
+      // stored before the reason was recorded: no error, and the rules alone built it
+      { source: 'quant', error: null, analystUsed: false },
+      // a stored error counts whatever the source says
+      { source: 'ai+quant', error: 'AI analyst failed: Error: the provider said something', analystUsed: false },
+    ] as const
+    for (const c of cases) {
+      await db.delete(deskRuns)
+      await db.insert(deskRuns).values({ source: c.source, regime: 'neutral', report: { ...legacyReport, source: c.source }, marketAsOf: new Date(), error: c.error })
+      const desk = await getDeskReport(db)
+      expect(desk.analystUsed).toBe(c.analystUsed)
+      expect(JSON.stringify(desk)).not.toContain('the provider said')
+    }
+    expect(fake.historyCalls).toBe(0)
+  })
+
+  it('says a stored report holds the regime only when the volatility index or every equity index was missing (markets-02)', async () => {
+    const cases: [string[] | undefined, boolean][] = [
+      [['vix'], true],
+      [REGIME_IDS.slice(1), true],
+      [['dax', 'hsi'], false], // the other equity indices still give the regime
+      [['BTC-USD'], false],
+      [[], false],
+      [undefined, false], // stored before the field existed
+    ]
+    for (const [missingInputs, held] of cases) {
+      await db.delete(deskRuns)
+      await db.insert(deskRuns).values({ source: 'quant', regime: 'risk_off', report: { ...legacyReport, ...(missingInputs && { missingInputs }) }, marketAsOf: new Date() })
+      expect((await getDeskReport(db)).regimeHeld).toBe(held)
+    }
+  })
+
+  it('hands out a newly built report as held exactly when the build held its regime at risk-off', async () => {
+    for (const [gone, held] of [[YAHOO_IDS, true], [['vix'], true], [['dax', 'hsi'], false]] as const) {
+      await db.delete(deskRuns)
+      fake.history = async () => without(completeHistory(), [...gone])
+      const desk = await getDeskReport(db)
+      expect(desk.regimeHeld).toBe(held)
+      expect(desk.report.regime === 'risk_off').toBe(held)
+    }
   })
 })

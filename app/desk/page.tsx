@@ -10,7 +10,7 @@ import { env } from '@/lib/env'
 import { CARET, direction, formatDateTime, formatPrice, formatUsd } from '@/lib/format'
 import { getMarketSnapshot } from '@/lib/markets/service'
 import { getDeskReport } from '@/lib/trading/desk'
-import { deskBook, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
+import { analystLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
 import { ensureAgent, loadPortfolio, platformHalted, type DecisionCode } from '@/lib/trading/engine'
 import { capitalLimitUsd, RISK_PROFILES } from '@/lib/trading/limits'
 import { lastRunLine, latestRun, orderReason, ownOrder, waitingProposals, type RunMessageCode } from '@/lib/trading/reporting'
@@ -57,7 +57,7 @@ const MESSAGES: Record<string, Message> = {
   reauth: ['For this change, sign out and sign in again first.', 'error'], 'need-plan': ['Live trading needs a Pilot or Desk subscription.', 'error'], 'need-link': ['Live trading needs a Coinbase link with trade permission.', 'error'],
   'need-2fa': ['Turn on two-factor authentication before trading live.', 'error'], 'need-ack': ['Tick the risk acknowledgement to trade live.', 'error'], 'not-active': ['Resume the agent before running it.', 'error'],
   'no-data': ['Market data is unavailable right now.', 'error'], 'coinbase-off': ['Coinbase linking is not configured on this deployment yet.', 'error'],
-  'billing-off': ['Billing is not configured on this deployment yet.', 'error'], 'link-failed': ['The Coinbase link did not complete. Try again.', 'error'], 'link-refused': ['Link refused: Coinbase granted permissions this app does not accept.', 'error'],
+  'billing-off': ['Billing is not configured on this deployment yet.', 'error'], 'link-failed': ['The Coinbase link did not complete. Try again.', 'error'], 'link-refused': ['Coinbase did not grant the permissions this app asks for, so the link was not saved.', 'error'],
   'link-taken': ['That Coinbase account is linked to another user.', 'error'], 'billing-success': ['Thanks. Your plan updates as soon as the payment is confirmed.', 'ok'],
 }
 
@@ -98,6 +98,10 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
   const book = deskBook({ opened: Boolean(opened), portfolio, capitalUsd: agent.policy.capitalUsd, prices })
   const notice = planNotice(agent, sub)
   const liveReady = plan.liveTrading && link.canTrade && user.twoFactorEnabled
+  const linkState = linkStatus(link)
+  // What the report was built without, and whether the AI analyst took part: fixed sentences, never the stored reason.
+  const dataGaps = desk && missingDataLine(desk.report.missingInputs, desk.regimeHeld)
+  const analystNote = desk && analystLine(desk.analystUsed)
 
   return (
     <>
@@ -155,12 +159,14 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
             <div className="sc-tile__head">
               <div>
                 <h2 className="sc-tile__title">Desk signals</h2>
-                <p className="sc-tile__desc">{desk ? `${desk.report.source === 'ai+quant' ? 'Rules, tilted by the AI analyst' : 'Rules only'} · as of ${formatDateTime(desk.report.asOf)}` : 'Unavailable'}</p>
+                <p className="sc-tile__desc">{desk ? `${desk.analystUsed ? 'Rules, tilted by the AI analyst · as of' : 'As of'} ${formatDateTime(desk.report.asOf)}` : 'Unavailable'}</p>
               </div>
               {desk && <Tag color={desk.report.regime === 'risk_on' ? 'teal' : desk.report.regime === 'risk_off' ? 'red' : 'gray'}>{desk.report.regime.replace('_', '-')}</Tag>}
             </div>
             {desk ? (
               <>
+                {dataGaps && <p className="sc-note sc-note--warning">{dataGaps}</p>}
+                {analystNote && <p className="sc-note">{analystNote}</p>}
                 <p className="sc-body">{desk.report.source === 'ai+quant' && <Tag color="blue">AI</Tag>} {desk.report.narrative}</p>
                 <div>
                   {desk.report.signals.map((s) => (
@@ -232,7 +238,8 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
           </div>
 
           <div className="sc-tile">
-            <div className="sc-tile__head"><h2 className="sc-tile__title">Coinbase</h2><Tag color={link.linked && !link.needsReauth ? 'green' : 'cool-gray'}>{link.needsReauth ? 'Link expired' : link.linked ? 'Linked' : 'Not linked'}</Tag></div>
+            <div className="sc-tile__head"><h2 className="sc-tile__title">Coinbase</h2><Tag color={linkState.color}>{linkState.label}</Tag></div>
+            {linkState.note && <p className="sc-note sc-note--warning">{linkState.note}</p>}
             <p className="sc-body">The link carries trade and read permissions only. It cannot send, withdraw or transfer, and you can revoke it here or in your Coinbase security settings at any time.</p>
             {!env.coinbase() && <p className="sc-note">Setup required: Coinbase must approve this app as an OAuth client before accounts can be linked. Paper trading works without it.</p>}
             <div className="sc-inline">

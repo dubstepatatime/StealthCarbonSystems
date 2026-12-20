@@ -1,9 +1,10 @@
 /**
  * What the desk shows about money, plans and modes: the headline figure, the notice when the plan no longer
- * covers a live agent, the Mode choices, and the book named on each order.
+ * covers a live agent, the Mode choices, the book named on each order, the desk report's gaps, and the
+ * Coinbase link's state.
  */
 import { describe, expect, it } from 'vitest'
-import { deskBook, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
+import { analystLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
 import { defaultPolicy } from '@/lib/trading/limits'
 import { dec } from '@/lib/trading/money'
 import type { AgentMode, AgentPortfolio } from '@/lib/trading/types'
@@ -79,5 +80,49 @@ describe('an order line', () => {
     const at = new Date('2026-12-20T13:05:00Z')
     expect(orderMeta({ createdAt: at, ledger: 'paper' })).toBe('2026-12-20 13:05 UTC · paper')
     expect(orderMeta({ createdAt: at, ledger: 'live' })).toBe('2026-12-20 13:05 UTC · live')
+  })
+})
+
+describe('the line about market data the report was built without (markets-02)', () => {
+  const HELD = ' Without the volatility index or the equity indices, the agent is held to the most cautious regime (risk-off).'
+
+  it('names a missing regime input and says the agent is held to the most cautious regime', () => {
+    expect(missingDataLine(['vix', 'spx', 'BTC-USD'], true)).toBe(`Market data was unavailable when this report was built: VIX volatility, S&P 500, Bitcoin.${HELD}`)
+  })
+
+  it('names a missing product by its display name, and says nothing about the regime', () => {
+    expect(missingDataLine(['BTC-USD'], false)).toBe('Market data was unavailable when this report was built: Bitcoin.')
+    // some equity indices missing still leaves the regime read from the others
+    expect(missingDataLine(['dax', 'hsi'], false)).toBe('Market data was unavailable when this report was built: DAX, Hang Seng.')
+  })
+
+  it('shows an input it has no name for as stored', () => {
+    expect(missingDataLine(['DOGE-USD'], false)).toBe('Market data was unavailable when this report was built: DOGE-USD.')
+  })
+
+  it('is absent when nothing was missing', () => {
+    expect(missingDataLine([], false)).toBeNull()
+  })
+})
+
+describe('the line about the AI analyst (gap-09)', () => {
+  it('says the report is rules only when the analyst took no part, in one fixed sentence', () => {
+    expect(analystLine(false)).toBe('Rules only: the AI analyst was not available for this report.')
+  })
+
+  it('is absent when the analyst took part', () => {
+    expect(analystLine(true)).toBeNull()
+  })
+})
+
+describe('the Coinbase link status (cb-08)', () => {
+  it('asks for a new link when the stored token can no longer be read, instead of calling it expired', () => {
+    expect(linkStatus({ linked: true, needsReauth: true, renewal: 'undecryptable' })).toEqual({ label: 'Needs renewing', color: 'cool-gray', note: 'Link needs renewing: link Coinbase again.' })
+  })
+
+  it('reads as expired when Coinbase stopped accepting the link, as linked when it works, and as not linked without one', () => {
+    expect(linkStatus({ linked: true, needsReauth: true, renewal: 'expired' })).toEqual({ label: 'Link expired', color: 'cool-gray', note: null })
+    expect(linkStatus({ linked: true, needsReauth: false, renewal: null })).toEqual({ label: 'Linked', color: 'green', note: null })
+    expect(linkStatus({ linked: false, needsReauth: false, renewal: null })).toEqual({ label: 'Not linked', color: 'cool-gray', note: null })
   })
 })

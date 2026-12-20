@@ -43,18 +43,28 @@ async function revokeStored(userId: string, row: StoredTokens): Promise<boolean>
   return revokeGrant({ accessToken, refreshToken })
 }
 
+/**
+ * Why a link needs renewing, as a fixed code: 'undecryptable' when the stored token can no longer be read
+ * (the encryption key changed), 'expired' when Coinbase stopped accepting it. Never the stored error text.
+ */
+export type LinkRenewal = 'undecryptable' | 'expired'
+
 export interface ConnectionView {
   linked: boolean
   canTrade: boolean
   needsReauth: boolean
+  /** Why the link needs renewing; null while it does not. */
+  renewal: LinkRenewal | null
   scopes: string[]
 }
 
 export async function getConnectionView(db: Db, userId: string): Promise<ConnectionView> {
   const [row] = await db.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
-  if (!row) return { linked: false, canTrade: false, needsReauth: false, scopes: [] }
+  if (!row) return { linked: false, canTrade: false, needsReauth: false, renewal: null, scopes: [] }
   const scopes = row.scopes.split(' ').filter(Boolean)
-  return { linked: true, canTrade: row.status === 'active' && canTrade(scopes), needsReauth: row.status !== 'active', scopes }
+  const needsReauth = row.status !== 'active'
+  const renewal: LinkRenewal | null = !needsReauth ? null : row.lastError === UNDECRYPTABLE ? 'undecryptable' : 'expired'
+  return { linked: true, canTrade: !needsReauth && canTrade(scopes), needsReauth, renewal, scopes }
 }
 
 /**

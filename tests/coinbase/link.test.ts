@@ -16,7 +16,7 @@ vi.mock('@/lib/db/client', async (importOriginal) => ({ ...(await importOriginal
 vi.mock('@/lib/auth/session', () => ({ currentUser: async () => h.user }))
 
 import { GET } from '@/app/api/coinbase/callback/route'
-import { disconnect, getAccessToken, getConnectionView, saveConnection } from '@/lib/coinbase/connection'
+import { disconnect, getAccessToken, getConnectionView, markNeedsReauth, saveConnection } from '@/lib/coinbase/connection'
 import { REQUESTED_SCOPES, type TokenSet } from '@/lib/coinbase/oauth'
 import { seal, sha256 } from '@/lib/security/crypto'
 
@@ -190,7 +190,7 @@ describe('a stored token that cannot be decrypted (cb-08)', () => {
     expect(await getAccessToken(db, userId)).toBeNull()
 
     expect(await linkRow(userId)).toMatchObject({ status: 'needs_reauth', lastError: 'undecryptable' })
-    expect(await getConnectionView(db, userId)).toMatchObject({ linked: true, canTrade: false, needsReauth: true })
+    expect(await getConnectionView(db, userId)).toMatchObject({ linked: true, canTrade: false, needsReauth: true, renewal: 'undecryptable' })
     // Nothing was sent to Coinbase: there was no readable token to send.
     expect(coinbase.tokenCalls).toBe(0)
 
@@ -206,5 +206,16 @@ describe('a stored token that cannot be decrypted (cb-08)', () => {
 
     expect(await getAccessToken(db, userId)).toBe('access_readable')
     expect(await linkRow(userId)).toMatchObject({ status: 'active', lastError: null })
+    expect(await getConnectionView(db, userId)).toMatchObject({ needsReauth: false, renewal: null })
+  })
+
+  it('names why any other link needs renewing with a fixed code, never the stored text', async () => {
+    const userId = await seedUser(db, 'u_refused_link')
+    await saveConnection(db, userId, tokenSet('refused', HOUR), coinbase.accountId)
+    await markNeedsReauth(db, userId, 'Coinbase said: <b>token revoked</b>')
+
+    const view = await getConnectionView(db, userId)
+    expect(view).toMatchObject({ linked: true, canTrade: false, needsReauth: true, renewal: 'expired' })
+    expect(JSON.stringify(view)).not.toContain('Coinbase said')
   })
 })

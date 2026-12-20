@@ -135,14 +135,36 @@ export async function buildDeskReport(history: Record<string, DailySeries>, now 
   return (await buildDeskRun(history, now)).report
 }
 
-type StoredDesk = { id: string; report: DeskReport }
+/**
+ * The current report, as getDeskReport hands it out. Why the AI analyst took no part stays in
+ * desk_runs.error and never leaves this module: the report is shared by every user, and that text can
+ * hold a provider's own message. Only whether the analyst took part does.
+ */
+export interface StoredDesk {
+  id: string
+  report: DeskReport & { missingInputs: string[] }
+  /** The AI analyst's answer went into this report. */
+  analystUsed: boolean
+  /** The regime is held at risk-off because the volatility index, or every equity index, was missing. */
+  regimeHeld: boolean
+}
+
+function storedDesk(id: string, report: DeskReport, error: string | null): StoredDesk {
+  const missingInputs = report.missingInputs ?? []
+  return {
+    id,
+    report: { ...report, missingInputs },
+    // A run stored before the reason was recorded has no error either, so the report's own source decides too.
+    analystUsed: error === null && report.source === 'ai+quant',
+    regimeHeld: missingInputs.includes('vix') || REGIME_EQUITY_IDS.every((i) => missingInputs.includes(i)),
+  }
+}
 
 /** The stored report, if it is still inside its reuse window. */
 async function freshStoredReport(db: DbOrTx, now: Date): Promise<StoredDesk | null> {
   const [latest] = await db.select().from(deskRuns).orderBy(desc(deskRuns.createdAt)).limit(1)
   if (!latest || now.getTime() - latest.createdAt.getTime() >= DESK_TTL_MS) return null
-  const report = latest.report as DeskReport
-  return { id: latest.id, report: { ...report, missingInputs: report.missingInputs ?? [] } }
+  return storedDesk(latest.id, latest.report as DeskReport, latest.error)
 }
 
 /** Postgres advisory-lock key for "a desk report is being rebuilt". Any fixed number no other lock uses. */
@@ -167,7 +189,7 @@ async function rebuild(db: Db, now: Date): Promise<StoredDesk> {
       .insert(deskRuns)
       .values({ source: report.source, regime: report.regime, report, marketAsOf: now, models: report.source === 'ai+quant' ? { orchestrator: env.aiModel() } : undefined, error: analystError })
       .returning({ id: deskRuns.id })
-    return { id: row!.id, report }
+    return storedDesk(row!.id, report, analystError)
   })
 }
 
