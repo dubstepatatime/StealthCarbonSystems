@@ -19,8 +19,29 @@ export type PlaceOrderResult =
   | { status: 'submitted'; exchangeOrderId: string }
   /** The order did not trade (an immediate-or-cancel order that found no price inside the collar). */
   | { status: 'cancelled'; exchangeOrderId: string | null; reason: string }
-  /** The exchange refused it. Safe to treat as "nothing happened". */
-  | { status: 'failed'; reason: string }
+  /**
+   * Nothing happened: the order was never sent, or the exchange refused it. Safe to plan again.
+   * Carries the exchange's id when the exchange created the order and then failed it.
+   */
+  | { status: 'failed'; reason: string; exchangeOrderId?: string }
+
+/**
+ * The order was sent, or may have been, and what became of it is not known.
+ *
+ * This is the only reason `placeOrder` may throw (any other throw is treated the same way). A failure
+ * that happens before anything is sent must be returned as `failed` instead, because an order with an
+ * unknown outcome blocks every later live order until it is settled.
+ */
+export class OrderOutcomeUnknownError extends Error {
+  constructor(
+    message: string,
+    /** The exchange's id for the order, when it was learned before things went wrong. */
+    readonly exchangeOrderId?: string,
+  ) {
+    super(message)
+    this.name = 'OrderOutcomeUnknownError'
+  }
+}
 
 export interface Broker {
   readonly ledger: Ledger
@@ -28,6 +49,7 @@ export interface Broker {
   getTopOfBook(productIds: string[]): Promise<Record<string, TopOfBook>>
   /** Taker fee as a fraction. */
   getFeeRate(): Promise<Big>
+  /** Resolves with what is known. Rejects only when the outcome is unknown; see OrderOutcomeUnknownError. */
   placeOrder(request: PlaceOrderRequest): Promise<PlaceOrderResult>
   /** Live only: balances the exchange reports as available. */
   getAvailable?(productIds: string[]): Promise<{ usd: Big; base: Record<string, Big | undefined> }>

@@ -2,7 +2,7 @@ import { eq } from 'drizzle-orm'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Db } from '@/lib/db/client'
 import { agents, coinbaseConnections, ledgers, orders, positions, subscriptions, user } from '@/lib/db/schema'
-import { simulateFill, type Broker } from '@/lib/trading/broker'
+import { OrderOutcomeUnknownError, simulateFill, type Broker } from '@/lib/trading/broker'
 import type { DeskReport } from '@/lib/trading/desk'
 import { dec } from '@/lib/trading/money'
 import type { AgentMode } from '@/lib/trading/types'
@@ -14,6 +14,8 @@ const book = () => ({ 'BTC-USD': quote(59_990, 60_010, { asOf: new Date() }), 'E
 const sent: string[] = []
 /** When set, the exchange call fails after it was made: the outcome of the order is unknown. */
 let timeout = false
+/** When set, the exchange call fails with exactly this error. */
+let thrown: Error | null = null
 const coinbase: Broker = {
   ledger: 'live',
   getProducts: async () => ({ 'BTC-USD': BTC, 'ETH-USD': ETH }),
@@ -22,6 +24,7 @@ const coinbase: Broker = {
   getAvailable: async () => ({ usd: dec(10_000), base: { 'BTC-USD': dec(1), 'ETH-USD': dec(10) } }),
   placeOrder: async ({ clientOrderId, ticket }) => {
     sent.push(clientOrderId)
+    if (thrown) throw thrown
     if (timeout) throw new Error('Request timed out')
     const fill = simulateFill(ticket, book()[ticket.productId as 'BTC-USD'], dec('0.012'))
     return fill ? { status: 'filled', exchangeOrderId: `cb-${clientOrderId}`, fill } : { status: 'cancelled', exchangeOrderId: null, reason: 'no price' }
@@ -50,6 +53,7 @@ beforeAll(async () => {
 beforeEach(() => {
   sent.length = 0
   timeout = false
+  thrown = null
 })
 
 const today = () => new Date().toISOString().slice(0, 10)
@@ -137,5 +141,15 @@ describe('an order whose outcome is unknown', () => {
     const rows = await db.select().from(orders).where(eq(orders.agentId, agentId))
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ status: 'submitted', error: 'Request timed out' })
+  })
+
+  it('keeps the exchange order id when the error that hides the outcome carries one', async () => {
+    const { agentId } = await liveAgent('u_unknown_with_id', 'auto')
+    thrown = new OrderOutcomeUnknownError('Lost the connection after the order was accepted', 'cb-order-77')
+
+    await runAgentTick(db, agentId, desk({ 'BTC-USD': 1 }), 'scheduled')
+    const rows = await db.select().from(orders).where(eq(orders.agentId, agentId))
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ status: 'submitted', exchangeOrderId: 'cb-order-77', error: 'Lost the connection after the order was accepted' })
   })
 })

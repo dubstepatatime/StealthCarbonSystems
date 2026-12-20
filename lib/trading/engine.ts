@@ -18,7 +18,7 @@ import { agentRuns, agents, equitySnapshots, ledgers, orders, positions, platfor
 import { env } from '@/lib/env'
 import { audit } from '@/lib/security/audit'
 import { planRebalance, targetWeights, valuePortfolio } from './allocator'
-import type { Broker, PlaceOrderResult } from './broker'
+import { OrderOutcomeUnknownError, type Broker, type PlaceOrderResult } from './broker'
 import type { DeskReport } from './desk'
 import { defaultPolicy, PLATFORM_LIMITS } from './limits'
 import { dec, maxBig, toDecimalString, usd, ZERO, type Big } from './money'
@@ -211,11 +211,13 @@ async function execute(db: Db, agent: Agent, ledger: Ledger, orderId: string, cl
     result = await broker.placeOrder({ clientOrderId, ticket })
   } catch (err) {
     // Unknown outcome: leave it as submitted so reconciliation settles it; never resend under a new id.
-    await db.update(orders).set({ error: err instanceof Error ? err.message.slice(0, 300) : 'Broker error' }).where(eq(orders.id, orderId))
+    // If the exchange's id was learned before things went wrong, keep it: it is the handle for settling the order.
+    const known = err instanceof OrderOutcomeUnknownError && err.exchangeOrderId ? { exchangeOrderId: err.exchangeOrderId } : {}
+    await db.update(orders).set({ error: err instanceof Error ? err.message.slice(0, 300) : 'Broker error', ...known }).where(eq(orders.id, orderId))
     return { portfolio, status: 'submitted' }
   }
   let next = portfolio
-  const patch: Partial<typeof orders.$inferInsert> = { status: STATUS_OF[result.status], exchangeOrderId: 'exchangeOrderId' in result ? result.exchangeOrderId : null }
+  const patch: Partial<typeof orders.$inferInsert> = { status: STATUS_OF[result.status], exchangeOrderId: result.exchangeOrderId ?? null }
   if (result.status === 'filled' || result.status === 'partially_filled') {
     const applied = applyFill(portfolio, ticket.productId, ticket.side, result.fill)
     next = applied.portfolio

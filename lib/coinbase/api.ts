@@ -11,7 +11,7 @@ import 'server-only'
 import { z } from 'zod'
 import type { Db } from '@/lib/db/client'
 import { fetchProductSpecs, fetchSpotProducts, fetchTopOfBook } from '@/lib/markets/providers/coinbase'
-import type { Broker, PlaceOrderRequest, PlaceOrderResult } from '@/lib/trading/broker'
+import { OrderOutcomeUnknownError, type Broker, type PlaceOrderRequest, type PlaceOrderResult } from '@/lib/trading/broker'
 import { TRADABLE_PRODUCTS } from '@/lib/trading/limits'
 import { dec, tryDec, ZERO, type Big } from '@/lib/trading/money'
 import type { TopOfBook } from '@/lib/trading/types'
@@ -20,11 +20,17 @@ import { getAccessToken, markNeedsReauth } from './connection'
 const HOST = 'https://api.coinbase.com'
 const ID_RE = /^[A-Za-z0-9-]{1,64}$/
 const ALLOWED_PRODUCTS: ReadonlySet<string> = new Set(TRADABLE_PRODUCTS)
+const ACCOUNTS_PAGE_SIZE = 250
+/** Hard bound on the accounts read: 5,000 accounts. Beyond it the read fails rather than report partial balances. */
+const MAX_ACCOUNT_PAGES = 20
 
 type Route = { method: 'GET' | 'POST'; path: string }
 const ROUTES = {
   user: (): Route => ({ method: 'GET', path: '/v2/user' }),
-  accounts: (): Route => ({ method: 'GET', path: '/api/v3/brokerage/accounts?limit=250' }),
+  accounts: (cursor?: string): Route => {
+    if (cursor !== undefined && (cursor.length < 1 || cursor.length > 512)) throw new Error('Bad accounts cursor')
+    return { method: 'GET', path: `/api/v3/brokerage/accounts?limit=${ACCOUNTS_PAGE_SIZE}${cursor === undefined ? '' : `&cursor=${encodeURIComponent(cursor)}`}` }
+  },
   fees: (): Route => ({ method: 'GET', path: '/api/v3/brokerage/transaction_summary?product_type=SPOT' }),
   createOrder: (): Route => ({ method: 'POST', path: '/api/v3/brokerage/orders' }),
   order: (id: string): Route => {
@@ -34,6 +40,14 @@ const ROUTES = {
 }
 
 export class CoinbaseAuthError extends Error {}
+/** Coinbase answered, and not with a 2xx. */
+export class CoinbaseHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`Coinbase answered ${status}`)
+  }
+}
+/** Answers to the create request that mean no order exists. A 401 is the fourth; `call` raises it as CoinbaseAuthError. */
+const CREATE_REFUSED: ReadonlySet<number> = new Set([400, 403, 422])
 
 async function call<T>(token: string, route: Route, schema: z.ZodType<T>, body?: unknown): Promise<T> {
   const res = await fetch(HOST + route.path, {
@@ -46,7 +60,7 @@ async function call<T>(token: string, route: Route, schema: z.ZodType<T>, body?:
   })
   if (res.status === 401) throw new CoinbaseAuthError('Coinbase rejected the token')
   const text = await res.text()
-  if (!res.ok) throw new Error(`Coinbase answered ${res.status}`)
+  if (!res.ok) throw new CoinbaseHttpError(res.status)
   let json: unknown
   try {
     json = JSON.parse(text)
@@ -63,6 +77,8 @@ export const fetchCoinbaseUserId = async (token: string) => (await call(token, R
 
 const accountsSchema = z.object({
   accounts: z.array(z.object({ currency: z.string(), available_balance: z.object({ value: z.string() }), retail_portfolio_id: z.string().nullish(), platform: z.string().nullish(), active: z.boolean().nullish() }).passthrough()),
+  has_more: z.boolean().nullish(),
+  cursor: z.string().nullish(),
 })
 const feesSchema = z.object({ fee_tier: z.object({ taker_fee_rate: z.string() }).passthrough() }).passthrough()
 const createSchema = z
@@ -82,8 +98,22 @@ export interface Balances {
   portfolioId: string | null
 }
 
+/** Every account the token can see. A missing account would read as a zero balance, so this never returns a partial list. */
+async function fetchAccounts(token: string) {
+  const accounts: z.infer<typeof accountsSchema>['accounts'] = []
+  let cursor: string | undefined
+  for (let page = 0; page < MAX_ACCOUNT_PAGES; page++) {
+    const res = await call(token, ROUTES.accounts(cursor), accountsSchema)
+    accounts.push(...res.accounts)
+    if (!res.has_more) return accounts
+    if (!res.cursor) throw new Error('Coinbase reported more accounts but gave no cursor')
+    cursor = res.cursor
+  }
+  throw new Error(`Coinbase reports more than ${MAX_ACCOUNT_PAGES * ACCOUNTS_PAGE_SIZE} accounts; balances were not read`)
+}
+
 export async function fetchBalances(token: string): Promise<Balances> {
-  const { accounts } = await call(token, ROUTES.accounts(), accountsSchema)
+  const accounts = await fetchAccounts(token)
   const spot = accounts.filter((a) => a.active !== false && (!a.platform || a.platform === 'ACCOUNT_PLATFORM_CONSUMER'))
   const base: Record<string, Big | undefined> = {}
   let usd = ZERO
@@ -100,6 +130,8 @@ export async function fetchBalances(token: string): Promise<Balances> {
   return { usd, base, portfolioId }
 }
 
+const reasonOf = (err: unknown) => (err instanceof Error && err.message ? err.message : 'Coinbase request failed')
+
 /** The live broker for one user. Returns null when there is no usable Coinbase link. */
 export async function createCoinbaseBroker(db: Db, userId: string): Promise<Broker | null> {
   const first = await getAccessToken(db, userId)
@@ -113,6 +145,10 @@ export async function createCoinbaseBroker(db: Db, userId: string): Promise<Brok
       if (err instanceof CoinbaseAuthError) await markNeedsReauth(db, userId, 'unauthorized')
       throw err
     }
+  }
+  /** A 401 ends the link. Recording that is best effort: it must never turn a known outcome into a thrown one. */
+  const flagIfUnauthorized = async (err: unknown) => {
+    if (err instanceof CoinbaseAuthError) await markNeedsReauth(db, userId, 'unauthorized').catch(() => {})
   }
 
   return {
@@ -132,43 +168,82 @@ export async function createCoinbaseBroker(db: Db, userId: string): Promise<Brok
     },
     getFeeRate: () => withToken(async (t) => dec((await call(t, ROUTES.fees(), feesSchema)).fee_tier.taker_fee_rate)),
     getAvailable: () => withToken(async (t) => fetchBalances(t)),
-    placeOrder: ({ clientOrderId, ticket }: PlaceOrderRequest): Promise<PlaceOrderResult> =>
-      withToken(async (token) => {
-        if (!ALLOWED_PRODUCTS.has(ticket.productId)) return { status: 'failed', reason: 'Product is not on the allow-list.' }
-        const { portfolioId } = await fetchBalances(token)
-        if (!portfolioId) return { status: 'failed', reason: 'No USD spot portfolio is shared with this app.' }
-        // An immediate-or-cancel limit order: it trades inside the price collar right now or not at all.
-        const body = {
-          client_order_id: clientOrderId,
-          product_id: ticket.productId,
-          side: ticket.side,
-          retail_portfolio_id: portfolioId,
-          order_configuration: { sor_limit_ioc: { base_size: ticket.baseSize, limit_price: ticket.limitPrice } },
-        }
-        const created = await call(token, ROUTES.createOrder(), createSchema, body)
-        const ok = created.success_response
-        if (!created.success || !ok) return { status: 'failed', reason: created.error_response?.message || created.error_response?.new_order_failure_reason || created.error_response?.error || 'Order refused.' }
-        // A replayed client order id returns the original order: make sure it is the one we meant.
-        if ((ok.product_id && ok.product_id !== ticket.productId) || (ok.side && ok.side !== ticket.side)) return { status: 'failed', reason: 'Exchange returned a different order for this id.' }
+    /**
+     * Three stages, told apart because the engine blocks all live trading on an order whose outcome is unknown:
+     * before the create request nothing was sent, so every failure is `failed`; the create request itself is
+     * `failed` on a definite refusal and throws on anything that may have reached the book; and once Coinbase
+     * has returned an order id, that id is always handed back.
+     */
+    async placeOrder({ clientOrderId, ticket }: PlaceOrderRequest): Promise<PlaceOrderResult> {
+      if (!ALLOWED_PRODUCTS.has(ticket.productId)) return { status: 'failed', reason: 'Product is not on the allow-list.' }
+      let token: string
+      let portfolioId: string | null
+      try {
+        const current = await getAccessToken(db, userId)
+        if (!current) return { status: 'failed', reason: 'Not sent: no usable Coinbase link.' }
+        token = current
+        portfolioId = (await fetchBalances(token)).portfolioId
+      } catch (err) {
+        await flagIfUnauthorized(err)
+        return { status: 'failed', reason: `Not sent: ${reasonOf(err)}` }
+      }
+      if (!portfolioId) return { status: 'failed', reason: 'No USD spot portfolio is shared with this app.' }
+      // An immediate-or-cancel limit order: it trades inside the price collar right now or not at all.
+      const body = {
+        client_order_id: clientOrderId,
+        product_id: ticket.productId,
+        side: ticket.side,
+        retail_portfolio_id: portfolioId,
+        order_configuration: { sor_limit_ioc: { base_size: ticket.baseSize, limit_price: ticket.limitPrice } },
+      }
+      let created: z.infer<typeof createSchema>
+      try {
+        created = await call(token, ROUTES.createOrder(), createSchema, body)
+      } catch (err) {
+        await flagIfUnauthorized(err)
+        if (err instanceof CoinbaseAuthError) return { status: 'failed', reason: 'Coinbase rejected the token; the order was refused.' }
+        if (err instanceof CoinbaseHttpError && CREATE_REFUSED.has(err.status)) return { status: 'failed', reason: `Coinbase refused the order (HTTP ${err.status}).` }
+        // A timeout, a dropped connection, 429, 5xx or an unreadable answer: the order may be on the book.
+        throw new OrderOutcomeUnknownError(reasonOf(err))
+      }
+      if (!created.success) return { status: 'failed', reason: created.error_response?.message || created.error_response?.new_order_failure_reason || created.error_response?.error || 'Order refused.' }
+      const ok = created.success_response
+      if (!ok) throw new OrderOutcomeUnknownError('Coinbase reported success without an order id')
+      // A replayed client order id returns the original order: make sure it is the one we meant.
+      if ((ok.product_id && ok.product_id !== ticket.productId) || (ok.side && ok.side !== ticket.side)) return { status: 'failed', reason: 'Exchange returned a different order for this id.' }
+      // The order exists. Its id is the only handle for settling it later, so nothing below may throw it away.
+      try {
         for (let attempt = 0; attempt < 4; attempt++) {
           await new Promise((r) => setTimeout(r, 400 * (attempt + 1)))
           const result = await readOrder(token, ok.order_id)
           if (result.status !== 'submitted') return result
         }
-        return { status: 'submitted', exchangeOrderId: ok.order_id }
-      }),
+      } catch (err) {
+        await flagIfUnauthorized(err)
+      }
+      return { status: 'submitted', exchangeOrderId: ok.order_id }
+    },
   }
+}
+
+const positive = (value: string | null | undefined): Big | null => {
+  const parsed = tryDec(value ?? '')
+  return parsed && parsed.gt(0) ? parsed : null
 }
 
 /** Read an order's outcome. Used right after placing and again when reconciling. */
 export async function readOrder(token: string, orderId: string): Promise<PlaceOrderResult> {
   const { order } = await call(token, ROUTES.order(orderId), orderSchema)
   const baseSize = tryDec(order.filled_size ?? '') ?? ZERO
-  const quoteUsd = tryDec(order.filled_value ?? '') ?? ZERO
   const feeUsd = tryDec(order.total_fees ?? '') ?? ZERO
   const done = ['FILLED', 'CANCELLED', 'EXPIRED', 'FAILED'].includes(order.status)
   if (!done) return { status: 'submitted', exchangeOrderId: order.order_id }
-  if (!baseSize.gt(0)) return order.status === 'FAILED' ? { status: 'failed', reason: 'Order failed at the exchange.' } : { status: 'cancelled', exchangeOrderId: order.order_id, reason: 'No price inside the collar.' }
-  const fill = { baseSize, quoteUsd, feeUsd, price: tryDec(order.average_filled_price ?? '') ?? quoteUsd.div(baseSize) }
+  if (!baseSize.gt(0)) return order.status === 'FAILED' ? { status: 'failed', exchangeOrderId: order.order_id, reason: 'Order failed at the exchange.' } : { status: 'cancelled', exchangeOrderId: order.order_id, reason: 'No price inside the collar.' }
+  // Something traded, so it cost something. A fill is never booked at zero: without a usable value it is
+  // priced from the average fill price, and without that either it stays unsettled.
+  const avgPrice = positive(order.average_filled_price)
+  const quoteUsd = positive(order.filled_value) ?? (avgPrice ? avgPrice.times(baseSize) : null)
+  if (!quoteUsd) return { status: 'submitted', exchangeOrderId: order.order_id }
+  const fill = { baseSize, quoteUsd, feeUsd, price: avgPrice ?? quoteUsd.div(baseSize) }
   return order.status === 'FILLED' ? { status: 'filled', exchangeOrderId: order.order_id, fill } : { status: 'partially_filled', exchangeOrderId: order.order_id, fill }
 }
