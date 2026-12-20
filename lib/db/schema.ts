@@ -135,7 +135,7 @@ export const agents = pgTable(
     haltReason: text('halt_reason'),
     riskProfile: text('risk_profile').$type<RiskProfile>().notNull().default('conservative'),
     policy: jsonb('policy').$type<RiskPolicy>().notNull(),
-    /** Minutes between ticks. Bounded by the plan. */
+    /** No longer read: the scheduler takes the cadence from the plan's minCadenceMinutes at run time. */
     cadenceMinutes: integer('cadence_minutes').notNull().default(1440),
     nextRunAt: ts('next_run_at'),
     /** A worker holds the agent until this time; nobody else may run it. */

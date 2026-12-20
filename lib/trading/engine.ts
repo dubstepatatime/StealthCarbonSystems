@@ -185,16 +185,34 @@ export interface TickResult {
   error?: string
 }
 
-export async function runAgentTick(db: Db, agentId: string, desk: { id: string; report: DeskReport }, now = new Date()): Promise<TickResult> {
+/** What started a run: the scheduler's cron, or the user pressing "Run now". Only a scheduled run moves the schedule. */
+export type RunTrigger = 'scheduled' | 'manual'
+
+/**
+ * When an agent that ran on schedule at `ranAt` is due again: one cadence later, less a tolerance.
+ * The cron does not fire at the same second each time (the platform may start it anywhere inside
+ * its hour) and this agent may be reached later in one invocation than in the next, so "exactly
+ * one cadence later" would miss the next slot and wait a whole extra one.
+ */
+export function nextScheduledRun(ranAt: Date, cadenceMinutes: number): Date {
+  const toleranceMinutes = Math.min(cadenceMinutes / 4, 120)
+  return new Date(ranAt.getTime() + (cadenceMinutes - toleranceMinutes) * 60_000)
+}
+
+export async function runAgentTick(db: Db, agentId: string, desk: { id: string; report: DeskReport }, trigger: RunTrigger, now = new Date()): Promise<TickResult> {
   const [agent] = await db.select().from(agents).where(eq(agents.id, agentId))
   if (!agent) return { outcome: 'error', summary: {}, error: 'Agent not found' }
   const ledger: Ledger = agent.mode === 'paper' ? 'paper' : 'live'
   const started = new Date()
   const finish = async (result: TickResult): Promise<TickResult> => {
     await db.insert(agentRuns).values({ agentId, ledger, deskRunId: desk.id, outcome: result.outcome, summary: result.summary, error: result.error, startedAt: started, finishedAt: new Date() })
-    const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.userId, agent.userId))
-    const cadence = Math.max(agent.cadenceMinutes, effectivePlan(sub).minCadenceMinutes)
-    await db.update(agents).set({ lastRunAt: now, nextRunAt: new Date(now.getTime() + cadence * 60_000), leaseUntil: null }).where(eq(agents.id, agentId))
+    const patch: Partial<typeof agents.$inferInsert> = { lastRunAt: now, leaseUntil: null }
+    if (trigger === 'scheduled') {
+      // The cadence is the plan's, read now, so an upgrade or downgrade applies from the next run.
+      const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.userId, agent.userId))
+      patch.nextRunAt = nextScheduledRun(now, effectivePlan(sub).minCadenceMinutes)
+    }
+    await db.update(agents).set(patch).where(eq(agents.id, agentId))
     return result
   }
   if (agent.status !== 'active') return finish({ outcome: 'skipped', summary: { note: `Agent is ${agent.status}.` } })
@@ -328,18 +346,27 @@ export async function decideOrder(db: Db, userId: string, orderId: string, appro
   return done.status === 'filled' || done.status === 'partially_filled' ? 'Order filled.' : done.status === 'submitted' ? 'Order sent.' : 'The order did not trade inside its price limit.'
 }
 
-/** Claim agents that are due, one lease each, so two workers never run the same agent. */
+/**
+ * Claim up to `limit` agents that are due, one lease each, so two workers never run the same agent.
+ * Agents trading real money come first, then whichever has been due longest (never run counts as longest).
+ */
 export async function claimDueAgents(db: Db, limit: number, now = new Date()): Promise<string[]> {
   const lease = new Date(now.getTime() + 5 * 60_000)
-  const due = await db
-    .select({ id: agents.id })
-    .from(agents)
-    .where(and(eq(agents.status, 'active'), or(isNull(agents.nextRunAt), lte(agents.nextRunAt, now)), or(isNull(agents.leaseUntil), lt(agents.leaseUntil, now))))
-    .limit(limit)
+  const due = and(eq(agents.status, 'active'), or(isNull(agents.nextRunAt), lte(agents.nextRunAt, now)), or(isNull(agents.leaseUntil), lt(agents.leaseUntil, now)))
   const claimed: string[] = []
-  for (const { id } of due) {
-    const [row] = await db.update(agents).set({ leaseUntil: lease }).where(and(eq(agents.id, id), or(isNull(agents.leaseUntil), lt(agents.leaseUntil, now)))).returning({ id: agents.id })
-    if (row) claimed.push(row.id)
+  while (claimed.length < limit) {
+    const candidates = await db
+      .select({ id: agents.id })
+      .from(agents)
+      .where(due)
+      .orderBy(sql`(${agents.mode} <> 'paper') desc`, sql`${agents.nextRunAt} asc nulls first`)
+      .limit(limit - claimed.length)
+    if (!candidates.length) break
+    // A candidate another worker took in the meantime is skipped here and no longer due on the next pass.
+    for (const { id } of candidates) {
+      const [row] = await db.update(agents).set({ leaseUntil: lease }).where(and(eq(agents.id, id), due)).returning({ id: agents.id })
+      if (row) claimed.push(row.id)
+    }
   }
   return claimed
 }

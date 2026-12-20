@@ -8,19 +8,28 @@ import { claimDueAgents, expireProposals, platformHalted, runAgentTick } from '@
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
 
+/** Time for running agents, counted from when the desk report is ready (building it can take half a minute). */
+const RUN_BUDGET_MS = 40_000
+/** No new run starts this close to the platform's stop at maxDuration, so the one in flight can finish. */
+const RESERVE_MS = 15_000
+
 /** The scheduler entry point. Only the platform's cron, which holds CRON_SECRET, may call it. */
 export async function GET(request: Request) {
   const sent = request.headers.get('authorization') ?? ''
   if (!safeEqual(sent, `Bearer ${env.cronSecret()}`)) return new Response(null, { status: 401 })
-  const deadline = Date.now() + 40_000 // from request entry; the platform stops us at 60s
+  const lastStart = Date.now() + maxDuration * 1000 - RESERVE_MS
   const db = await getDb()
   await expireProposals(db)
   if (await platformHalted(db)) return NextResponse.json({ halted: true })
   const desk = await getDeskReport(db)
+  const deadline = Math.min(Date.now() + RUN_BUDGET_MS, lastStart)
   const outcomes: Record<string, number> = {}
-  for (const id of await claimDueAgents(db, 25)) {
-    if (Date.now() > deadline) break // unclaimed work is picked up next time; leases expire on their own
-    const { outcome } = await runAgentTick(db, id, desk)
+  // One agent at a time: an agent this invocation does not reach is never leased, so it stays
+  // available to its owner and due for the next cron. Live agents and the longest overdue go first.
+  while (Date.now() < deadline) {
+    const [id] = await claimDueAgents(db, 1)
+    if (!id) break
+    const { outcome } = await runAgentTick(db, id, desk, 'scheduled')
     outcomes[outcome] = (outcomes[outcome] ?? 0) + 1
   }
   return NextResponse.json({ regime: desk.report.regime, outcomes })

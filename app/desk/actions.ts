@@ -120,7 +120,7 @@ export async function runNow() {
   const desk = await getDeskReport(db).catch(() => null)
   if (!desk) done('no-data')
   if (!(await acquireLease(db, agent.id))) done('busy')
-  const result = await runAgentTick(db, agent.id, desk!) // releases the lease when it finishes
+  const result = await runAgentTick(db, agent.id, desk!, 'manual') // releases the lease when it finishes; the schedule stays as it was
   done(result.outcome === 'error' ? 'run-error' : result.outcome === 'halted' ? 'halted' : 'ran')
 }
 

@@ -40,7 +40,7 @@ describe('agent engine', () => {
   it('starts every agent paused, in paper mode, and does nothing until resumed', async () => {
     const agent = await ensureAgent(db, await seedUser(db, 'u_paused'))
     expect(agent).toMatchObject({ mode: 'paper', status: 'paused' })
-    expect((await runAgentTick(db, agent.id, desk(1))).outcome).toBe('skipped')
+    expect((await runAgentTick(db, agent.id, desk(1), 'scheduled')).outcome).toBe('skipped')
     expect(placed).toHaveLength(0)
   })
 
@@ -49,7 +49,7 @@ describe('agent engine', () => {
     const agent = await ensureAgent(db, userId)
     await db.update(agents).set({ status: 'active' }).where(eq(agents.id, agent.id))
 
-    const first = await runAgentTick(db, agent.id, desk(1))
+    const first = await runAgentTick(db, agent.id, desk(1), 'scheduled')
     expect(first).toMatchObject({ outcome: 'ok', summary: { filled: 1 } })
     const [pos] = await db.select().from(positions).where(eq(positions.agentId, agent.id))
     const [cash] = await db.select().from(ledgers).where(eq(ledgers.agentId, agent.id))
@@ -60,10 +60,10 @@ describe('agent engine', () => {
     expect(dec(pos!.costUsd).eq(spent)).toBe(true)
 
     // cooldown: an immediate second run adds nothing
-    const second = await runAgentTick(db, agent.id, desk(1))
+    const second = await runAgentTick(db, agent.id, desk(1), 'scheduled')
     expect(second.summary.filled).toBe(0)
 
-    const exit = await runAgentTick(db, agent.id, desk(-1))
+    const exit = await runAgentTick(db, agent.id, desk(-1), 'scheduled')
     expect(exit.summary.filled).toBe(1)
     expect(await db.select().from(positions).where(eq(positions.agentId, agent.id))).toHaveLength(0)
     const [after] = await db.select().from(ledgers).where(eq(ledgers.agentId, agent.id))
@@ -91,9 +91,9 @@ describe('agent engine', () => {
     await db.update(agents).set({ status: 'active' }).where(eq(agents.id, agent.id))
     await db.update(ledgers).set({ cashUsd: '900', dayStartEquityUsd: '1000', dayStartDate: new Date().toISOString().slice(0, 10) }).where(eq(ledgers.agentId, agent.id))
     const before = placed.length
-    expect((await runAgentTick(db, agent.id, desk(1))).outcome).toBe('halted')
+    expect((await runAgentTick(db, agent.id, desk(1), 'scheduled')).outcome).toBe('halted')
     expect((await db.select().from(agents).where(eq(agents.id, agent.id)))[0]).toMatchObject({ status: 'halted', haltReason: 'DAILY_LOSS_LIMIT' })
-    expect((await runAgentTick(db, agent.id, desk(1))).outcome).toBe('skipped')
+    expect((await runAgentTick(db, agent.id, desk(1), 'scheduled')).outcome).toBe('skipped')
     expect(placed.length).toBe(before)
   })
 
@@ -102,7 +102,7 @@ describe('agent engine', () => {
     const agent = await ensureAgent(db, owner)
     await db.update(agents).set({ status: 'active', mode: 'auto' }).where(eq(agents.id, agent.id))
     const before = placed.length
-    expect((await runAgentTick(db, agent.id, desk(1))).outcome).toBe('skipped')
+    expect((await runAgentTick(db, agent.id, desk(1), 'scheduled')).outcome).toBe('skipped')
     expect(placed.length).toBe(before)
 
     const [order] = await db.insert(orders).values({ agentId: agent.id, userId: owner, ledger: 'paper', clientOrderId: 'await-1', productId: 'BTC-USD', side: 'BUY', status: 'awaiting_approval', notionalUsd: '50', reason: 'test', riskChecks: [] }).returning()
