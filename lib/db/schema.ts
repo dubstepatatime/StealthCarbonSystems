@@ -211,6 +211,8 @@ export const orders = pgTable(
     clientOrderId: text('client_order_id').notNull(),
     productId: text('product_id').notNull(),
     side: text('side').$type<Side>().notNull(),
+    /** True when the intent was a full exit, so an approval re-checks it as one rather than as a partial sell. */
+    closePosition: boolean('close_position').notNull().default(false),
     status: text('status').$type<OrderStatus>().notNull(),
     baseSize: money('base_size'),
     limitPrice: money('limit_price'),
@@ -251,6 +253,8 @@ export interface AgentRunSummary {
   approved?: number
   rejected?: number
   filled?: number
+  /** Set when the run ended before every intent was handled, and why. */
+  stopped?: 'order_outcome_unknown'
   note?: string
 }
 

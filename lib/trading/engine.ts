@@ -9,7 +9,7 @@
  * tick therefore cannot place the same order twice.
  */
 import 'server-only'
-import { and, desc, eq, gte, inArray, isNull, lt, lte, or, sql } from 'drizzle-orm'
+import { and, desc, eq, gte, inArray, isNull, lt, lte, ne, or, sql } from 'drizzle-orm'
 import { effectivePlan } from '@/lib/billing/plans'
 import { createCoinbaseBroker } from '@/lib/coinbase/api'
 import { getConnectionView } from '@/lib/coinbase/connection'
@@ -93,8 +93,14 @@ interface Prepared {
   mids: Record<string, Big | undefined>
 }
 
-/** Everything the risk engine needs, gathered fresh. */
-async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, now: Date): Promise<Prepared | { error: string }> {
+/**
+ * Everything the risk engine needs, gathered fresh.
+ *
+ * `decidingOrderId` is the proposal being approved. By then it is already claimed as `submitted`, so it
+ * is left out of the unsettled check and of the day's buys: it must not block or count against itself.
+ */
+async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, now: Date, decidingOrderId?: string): Promise<Prepared | { error: string }> {
+  const notDeciding = decidingOrderId ? ne(orders.id, decidingOrderId) : undefined
   const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.userId, agent.userId))
   const [owner] = await db.select({ twoFactorEnabled: user.twoFactorEnabled }).from(user).where(eq(user.id, agent.userId))
   const link = await getConnectionView(db, agent.userId)
@@ -103,7 +109,7 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
 
   if (ledger === 'live') {
     // An order the exchange accepted but has not reported on could still fill. Until it is settled the book is incomplete, so nothing new is sent.
-    const [open] = await db.select({ id: orders.id }).from(orders).where(and(eq(orders.agentId, agent.id), eq(orders.ledger, 'live'), eq(orders.status, 'submitted'))).limit(1)
+    const [open] = await db.select({ id: orders.id }).from(orders).where(and(eq(orders.agentId, agent.id), eq(orders.ledger, 'live'), eq(orders.status, 'submitted'), notDeciding)).limit(1)
     if (open) return { error: 'An earlier order is still unsettled. No new orders until it is resolved.' }
   }
   const portfolio = await loadPortfolio(db, agent.id, ledger)
@@ -116,7 +122,7 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
   const todays = await db
     .select({ productId: orders.productId, notionalUsd: orders.notionalUsd, createdAt: orders.createdAt })
     .from(orders)
-    .where(and(eq(orders.agentId, agent.id), eq(orders.ledger, ledger), eq(orders.side, 'BUY'), inArray(orders.status, ['submitted', 'filled', 'partially_filled']), gte(orders.createdAt, new Date(now.getTime() - 24 * 3_600_000))))
+    .where(and(eq(orders.agentId, agent.id), eq(orders.ledger, ledger), eq(orders.side, 'BUY'), inArray(orders.status, ['submitted', 'filled', 'partially_filled']), gte(orders.createdAt, new Date(now.getTime() - 24 * 3_600_000)), notDeciding))
   const lastBuyAt: Record<string, Date | undefined> = {}
   let buyCount = 0
   let turnover = ZERO
@@ -285,6 +291,7 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
     let approved = 0
     let rejected = 0
     let filled = 0
+    let stopped: AgentRunSummary['stopped']
 
     for (const intent of intents) {
       // Re-mark after each fill so later checks see the cash and positions as they now are.
@@ -302,6 +309,7 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
           clientOrderId,
           productId: intent.productId,
           side: intent.side,
+          closePosition: intent.closePosition === true,
           status: !decision.approved ? 'rejected' : 'awaiting_approval',
           baseSize: decision.ticket?.baseSize,
           limitPrice: decision.ticket?.limitPrice,
@@ -329,6 +337,12 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
       }
       const done = await execute(db, agent, ledger, row!.id, clientOrderId, decision, broker, portfolio)
       portfolio = done.portfolio
+      if (done.status === 'submitted') {
+        // The order may have traded, or may yet. The book, the day's counters and the exchange balance are all
+        // unknown until it settles, so nothing else is evaluated or sent; the next run plans again from the settled book.
+        stopped = 'order_outcome_unknown'
+        break
+      }
       if (done.status === 'filled' || done.status === 'partially_filled') {
         filled++
         if (intent.side === 'BUY') {
@@ -338,7 +352,7 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
         }
       }
     }
-    return finish({ outcome: intents.length ? 'ok' : 'no_trades', summary: { regime: desk.report.regime, equityUsd: usd(equity), targets, intents: intents.length, approved, rejected, filled } })
+    return finish({ outcome: intents.length ? 'ok' : 'no_trades', summary: { regime: desk.report.regime, equityUsd: usd(equity), targets, intents: intents.length, approved, rejected, filled, ...(stopped && { stopped, note: 'Stopped early: an order was sent and its outcome is not known yet. Nothing more is sent until it is settled.' }) } })
   } catch (err) {
     return finish({ outcome: 'error', summary: {}, error: err instanceof Error ? err.message.slice(0, 300) : 'Unknown error' })
   }
@@ -364,7 +378,7 @@ export async function decideOrder(db: Db, userId: string, orderId: string, appro
   if (order.expiresAt && order.expiresAt < now) return fail('expired', 'That proposal expired. The agent will look again on its next run.')
   const [agent] = await db.select().from(agents).where(and(eq(agents.id, order.agentId), eq(agents.userId, userId)))
   if (!agent) return fail('failed', 'Agent not found.')
-  const prepared = await prepare(db, agent, order.ledger, order.createdAt, now)
+  const prepared = await prepare(db, agent, order.ledger, order.createdAt, now, orderId)
   if ('error' in prepared) return fail('failed', prepared.error)
   // Circuit breakers apply to approvals too: losses since the proposal may have crossed a limit.
   const [book] = await db.select().from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, order.ledger)))
@@ -375,7 +389,8 @@ export async function decideOrder(db: Db, userId: string, orderId: string, appro
     await audit(db, { userId, actor: 'agent', action: 'agent.halted', targetType: 'agent', targetId: agent.id, summary: HALT_MESSAGES[halt] })
     return fail('rejected', HALT_MESSAGES[halt])
   }
-  const intent: TradeIntent = { productId: order.productId, side: order.side, notionalUsd: dec(order.notionalUsd), reason: order.reason, targetWeight: 0, currentWeight: 0 }
+  // A full exit is re-checked as a full exit: it sells the whole position and only has to clear the exchange minimum.
+  const intent: TradeIntent = { productId: order.productId, side: order.side, notionalUsd: dec(order.notionalUsd), closePosition: order.closePosition, reason: order.reason, targetWeight: 0, currentWeight: 0 }
   const decision = evaluateIntent(intent, prepared.ctx)
   if (!decision.approved) {
     await db.update(orders).set({ riskChecks: decision.checks }).where(eq(orders.id, orderId))
