@@ -132,4 +132,24 @@ describe('the reason shown on an order', () => {
     expect(orderReason({ status: 'filled', error: null, riskChecks })).toBeNull()
     expect(orderReason({ status: 'awaiting_approval', error: null, riskChecks: [] })).toBeNull()
   })
+
+  it('is the stored reason on a live order that is still unsettled, so the owner sees why nothing more is sent', () => {
+    const riskChecks: RiskCheck[] = [{ code: 'KILL_SWITCH', outcome: 'pass', message: 'Platform trading is enabled.' }]
+    // Every reason the engine stores on an order it leaves `submitted` (tests/trading/live-broker.test.ts and approval.test.ts pin where each is written).
+    for (const stored of [
+      'Outcome unknown: Coinbase did not confirm this order. The next live run checks it with Coinbase before sending anything else.',
+      'Filled at Coinbase but could not be booked: it cost more than the agent has in cash. No new live orders are sent until it is resolved.',
+      'Filled at Coinbase but could not be booked: it sold more than the agent holds. No new live orders are sent until it is resolved.',
+      'Not booked yet: Coinbase reported this order, but it could not be recorded. The next run will try again.',
+    ]) {
+      expect(orderReason({ status: 'submitted', error: stored, riskChecks })).toBe(stored)
+    }
+  })
+
+  it('is nothing for an order being sent that carries no reason', () => {
+    const riskChecks: RiskCheck[] = [{ code: 'COOLDOWN', outcome: 'fail', message: 'Last BTC-USD buy was 3 min ago; cooldown is 240 min.' }]
+    expect(orderReason({ status: 'submitted', error: null, riskChecks: [] })).toBeNull()
+    // A risk check never stands in for a reason on an order that was sent.
+    expect(orderReason({ status: 'submitted', error: null, riskChecks })).toBeNull()
+  })
 })

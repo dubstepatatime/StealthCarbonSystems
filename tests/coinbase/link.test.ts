@@ -149,6 +149,33 @@ describe('linking (cb-05, cb-06)', () => {
     expect(entry.metadata).toMatchObject({ reason: 'scopes_not_stated', revokeRequestAccepted: true })
   })
 
+  it('says in the refusal that Coinbase was asked to revoke what it just granted, and never that it was revoked', async () => {
+    const userId = await seedUser(db, 'u_refused_revoke_ok')
+
+    expect(await finishLink(userId, granted('refused_ok'))).toBe('link-refused')
+
+    const [entry] = await auditRows(userId, 'coinbase.link.refused')
+    expect(entry.metadata).toMatchObject({ reason: 'scopes_not_stated', revokeRequestAccepted: true })
+    expect(entry.summary).toBe(
+      "Coinbase link refused: Coinbase did not state which permissions it granted. Coinbase accepted the request to revoke the permissions it just granted, but its answer does not show whether that worked: check this app's access in your Coinbase settings.",
+    )
+    expect(entry.summary).not.toMatch(CLAIMS_REVOKED)
+  })
+
+  it.each([['an error status', 503 as const], ['no connection', 'down' as const]])('says so in the refusal, with the same advice, when the request to revoke what Coinbase just granted meets %s', async (_name, behaviour) => {
+    const userId = await seedUser(db, `u_refused_revoke_fail_${seq}`)
+    coinbase.revoke = behaviour
+
+    expect(await finishLink(userId, granted('refused_fail'))).toBe('link-refused')
+
+    expect(coinbase.revoked.length).toBeGreaterThan(0)
+    const [entry] = await auditRows(userId, 'coinbase.link.refused')
+    expect(entry.metadata).toMatchObject({ reason: 'scopes_not_stated', revokeRequestAccepted: false })
+    expect(entry.summary).toBe(
+      "Coinbase link refused: Coinbase did not state which permissions it granted. The request to revoke the permissions Coinbase just granted could not be sent or was refused: check this app's access in your Coinbase settings.",
+    )
+  })
+
   it('still refuses a scope outside the list this app asks for', async () => {
     const userId = await seedUser(db, 'u_overscope')
 
@@ -301,6 +328,30 @@ describe('unlinking or relinking while a run holds the agent (lease-01)', () => 
     expect(await auditRows(userId, 'coinbase.linked')).toHaveLength(0)
     const [entry] = await auditRows(userId, 'coinbase.link.refused')
     expect(entry.metadata).toEqual({ reason: 'agent_busy', revokeRequestAccepted: true })
+    expect(entry.summary).toBe(
+      "Coinbase link not saved: the agent was busy with a run. Link again in a moment. Coinbase accepted the request to revoke the permissions it just granted, but its answer does not show whether that worked: check this app's access in your Coinbase settings.",
+    )
+    expect(entry.summary).not.toMatch(CLAIMS_REVOKED)
+  })
+
+  it.each([['an error status', 503 as const], ['no connection', 'down' as const]])('when the agent is busy and the request to revoke the grant just made meets %s, the audit entry says so, with the same advice', async (_name, behaviour) => {
+    const { userId, agentId } = await tradingLive(`u_relink_busy_fail_${seq}`, `cb_relink_busy_fail_${seq}`)
+    expect(await acquireLease(db, agentId)).toBe(true)
+    coinbase.revoke = behaviour
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] })
+    try {
+      expect(await fastForward(finishLink(userId, granted('busy_fail')))).toBe('busy')
+    } finally {
+      vi.useRealTimers()
+    }
+
+    expect(coinbase.revoked.length).toBeGreaterThan(0)
+    const [entry] = await auditRows(userId, 'coinbase.link.refused')
+    expect(entry.metadata).toEqual({ reason: 'agent_busy', revokeRequestAccepted: false })
+    expect(entry.summary).toBe(
+      "Coinbase link not saved: the agent was busy with a run. Link again in a moment. The request to revoke the permissions Coinbase just granted could not be sent or was refused: check this app's access in your Coinbase settings.",
+    )
   })
 
   it('the callback saves the link once the run lets go of the agent, and only then resets the live book for the new account', async () => {

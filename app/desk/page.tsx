@@ -273,7 +273,7 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
             <div>
               {recent.length === 0 && <p className="sc-body">No orders yet. The agent trades only when a position is far enough from its target.</p>}
               {recent.map((o) => {
-                // Why it did not trade, from the order itself: its stored error, or the first risk check it failed.
+                // Why it did not trade, or why it is still unsettled, from the order itself: its stored error, or the first risk check it failed.
                 const why = orderReason(o)
                 return (
                   <div key={o.id} className="sc-row">
