@@ -4,7 +4,7 @@
  * Long-only, spot-only, cash is the default. Deterministic: the same inputs
  * always give the same intents, so every trade can be replayed and explained.
  */
-import { dec, toNumber, ZERO, type Big } from './money'
+import { dec, minBig, toNumber, ZERO, type Big } from './money'
 import { REGIME_EXPOSURE_SCALE } from './signals'
 import type { AgentPortfolio, Regime, RiskPolicy, TradeIntent } from './types'
 
@@ -16,13 +16,13 @@ export interface TargetInputs {
   convictions: Record<string, number>
   regime: Regime
   policy: RiskPolicy
-  /** Current weights, for hysteresis: a held position is not closed on a merely weak signal. */
+  /** Current weights against the sizing base, for hysteresis: a held position is not closed on a merely weak signal. */
   currentWeights: Record<string, number>
 }
 
 /**
- * Target weight of equity per product, as fractions that sum to at most the
- * exposure limit scaled by the regime.
+ * Target weight per product, as fractions of the sizing base that sum to at
+ * most the exposure limit scaled by the regime.
  *
  * - conviction > ENTRY_THRESHOLD: weight grows linearly up to the per-asset cap.
  * - 0 <= conviction <= ENTRY_THRESHOLD: hold what is held (never add).
@@ -72,11 +72,27 @@ export function valuePortfolio(portfolio: AgentPortfolio, mids: Record<string, B
   return { equityUsd: equity, values, weights, unpriced }
 }
 
+/**
+ * What orders and targets are sized from: the lower of the book's equity and the capital setting. Capital is a
+ * ceiling on the money at work, so a book worth more than the setting (after a cut, a downgrade or gains) trims
+ * to targets sized from the setting and keeps the rest as cash, and no quote can raise this above the setting.
+ */
+export function sizingBase(equityUsd: Big, capitalUsd: string): Big {
+  return minBig(equityUsd, dec(capitalUsd))
+}
+
+/** Each position's value as a fraction of the sizing base. */
+export function weightsOf(values: Record<string, Big>, baseUsd: Big): Record<string, number> {
+  return Object.fromEntries(Object.entries(values).map(([productId, v]) => [productId, baseUsd.gt(0) ? toNumber(v.div(baseUsd)) : 0]))
+}
+
 export interface RebalanceInputs {
   targets: Record<string, number>
   portfolio: AgentPortfolio
   mids: Record<string, Big | undefined>
   policy: RiskPolicy
+  /** What the target weights are fractions of, and what the current weights are measured against (see `sizingBase`). */
+  sizingBaseUsd: Big
 }
 
 /**
@@ -84,9 +100,10 @@ export interface RebalanceInputs {
  * proceeds can fund buys; within each side, the largest drift goes first.
  * Positions in products that are no longer in the universe are closed.
  */
-export function planRebalance({ targets, portfolio, mids, policy }: RebalanceInputs): TradeIntent[] {
-  const { equityUsd, values, weights } = valuePortfolio(portfolio, mids)
-  if (equityUsd.lte(0)) return []
+export function planRebalance({ targets, portfolio, mids, policy, sizingBaseUsd: base }: RebalanceInputs): TradeIntent[] {
+  const { values } = valuePortfolio(portfolio, mids)
+  if (base.lte(0)) return []
+  const weights = weightsOf(values, base)
   const band = policy.rebalanceBandPct / 100
   const minOrder = dec(policy.minOrderUsd)
   const products = new Set([...policy.universe, ...Object.keys(portfolio.positions)])
@@ -99,7 +116,7 @@ export function planRebalance({ targets, portfolio, mids, policy }: RebalanceInp
     const targetWeight = inUniverse ? (targets[productId] ?? 0) : 0
     const currentValue = values[productId] ?? ZERO
     const currentWeight = weights[productId] ?? 0
-    const delta = equityUsd.times(targetWeight).minus(currentValue)
+    const delta = base.times(targetWeight).minus(currentValue)
     const drift = Math.abs(targetWeight - currentWeight)
 
     if (targetWeight === 0 && currentValue.gt(0)) {

@@ -128,26 +128,25 @@ describe('changing capital', () => {
   it('keeps a 5% drawdown at 5% when capital is cut from 1000 to 500, and is not a loss for the day', async () => {
     const { userId, agentId } = await agentWith('u_cut', 'active', { cash: '950', peak: '1000', dayStart: '1000', day: yesterday(), lastEquity: '950' })
     expect(await saveAgentSettings(db, userId, agentId, settings('500'))).toBe('saved')
-    // The book holds $450 above the new capital and gives that back; the $50 it lost is realised (it is all cash) and written off.
+    // The $500 cut comes out of the cash.
     const cut = await bookRow(agentId)
-    expect(dec(cut.cashUsd).eq(500)).toBe(true)
-    expect(dec(cut.capitalUsd).eq(500)).toBe(true)
-    expect(drawdown(cut, '500')).toBe('0.05')
+    expect(dec(cut.cashUsd).eq(450)).toBe(true)
+    expect(drawdown(cut, '450')).toBe('0.05')
 
-    // The next day's first run opens at the equity after the change, so the $450 taken out is not a daily loss.
+    // The next day's first run opens at the equity after the change, so the $500 taken out is not a daily loss.
     const run = await runAgentTick(db, agentId, desk, 'scheduled')
     expect(run.outcome).toBe('ok')
     expect(await agentRow(agentId)).toMatchObject({ status: 'active', haltReason: null })
-    expect(dec((await bookRow(agentId)).dayStartEquityUsd).eq(500)).toBe(true)
+    expect(dec((await bookRow(agentId)).dayStartEquityUsd).eq(450)).toBe(true)
   })
 
   it('keeps the same day\'s loss where it was when capital is cut', async () => {
-    // 1% down on the day, inside the 2% limit. Taking the $490 it holds above $500 out must not turn that into a breach.
+    // 1% down on the day, inside the 2% limit. Taking the $500 cut out must not turn that into a breach.
     const { userId, agentId } = await agentWith('u_cut_same_day', 'active', { cash: '990', peak: '1000', dayStart: '1000', day: today(), lastEquity: '990' })
     expect(await saveAgentSettings(db, userId, agentId, settings('500'))).toBe('saved')
     const cut = await bookRow(agentId)
-    expect(dec(cut.cashUsd).eq(500)).toBe(true)
-    expect(dec(cut.dayStartEquityUsd).minus(500).div(cut.dayStartEquityUsd).round(12).toFixed()).toBe('0.01')
+    expect(dec(cut.cashUsd).eq(490)).toBe(true)
+    expect(dec(cut.dayStartEquityUsd).minus(490).div(cut.dayStartEquityUsd).round(12).toFixed()).toBe('0.01')
     expect((await runAgentTick(db, agentId, desk, 'scheduled')).outcome).toBe('ok')
   })
 
@@ -221,13 +220,11 @@ describe('a plan downgraded below the capital', () => {
   })
 
   it('lets the owner lower capital to the live limit, and the live book gives back what its cash allows', async () => {
-    // $8,000 of the $10,000 is still invested: the live book gives its $2,000 of cash back now and owes the other $5,500.
+    // $8,000 of the $10,000 is still invested: the live book gives its $2,000 of cash back, and the rest of the cut is not owed.
     const invested = await downgraded('u_down_invested', '2000')
     expect(await saveAgentSettings(db, invested.userId, invested.agentId, settings('2500', 'auto', PLANS.pilot))).toBe('saved')
     expect(await agentRow(invested.agentId)).toMatchObject({ mode: 'auto', policy: { capitalUsd: '2500' } })
-    const owing = await bookRow(invested.agentId, 'live')
-    expect(dec(owing.cashUsd).eq(0)).toBe(true)
-    expect(dec(owing.capitalUsd).eq(8000)).toBe(true)
+    expect(dec((await bookRow(invested.agentId, 'live')).cashUsd).eq(0)).toBe(true)
 
     // With $8,000 in cash it can.
     const sold = await downgraded('u_down_sold', '8000')
@@ -241,47 +238,24 @@ describe('a plan downgraded below the capital', () => {
     expect(await saveAgentSettings(db, userId, agentId, settings('10000', 'paper', PLANS.pilot))).toBe('saved')
     // In paper the cut is never refused. The idle live book gives up its $2,000 of cash and keeps the BTC.
     expect(await saveAgentSettings(db, userId, agentId, settings('2500', 'paper', PLANS.pilot))).toBe('saved')
-    const idle = await bookRow(agentId, 'live')
-    expect(dec(idle.cashUsd).eq(0)).toBe(true)
-    expect(dec(idle.capitalUsd).eq(8000)).toBe(true)
+    expect(dec((await bookRow(agentId, 'live')).cashUsd).eq(0)).toBe(true)
 
-    // Going live at $2,500 is saved. The live book still holds $8,000 against $2,500 and owes the difference from its sales.
+    // Going live at $2,500 is saved. The live book still holds $8,000 of BTC; the agent sizes it from the $2,500.
     expect(await saveAgentSettings(db, userId, agentId, settings('2500', 'auto', PLANS.pilot))).toBe('saved')
     expect(await agentRow(agentId)).toMatchObject({ mode: 'auto', policy: { capitalUsd: '2500' } })
-    const live = await bookRow(agentId, 'live')
-    expect(dec(live.cashUsd).eq(0)).toBe(true)
-    expect(dec(live.capitalUsd).eq(8000)).toBe(true)
+    expect(dec((await bookRow(agentId, 'live')).cashUsd).eq(0)).toBe(true)
     expect(await db.select().from(positions).where(and(eq(positions.agentId, agentId), eq(positions.ledger, 'live')))).toHaveLength(1)
   })
 })
 
-describe('the capital each book is funded with', () => {
-  it('is the policy capital when the book is opened', async () => {
+describe('the books', () => {
+  it('open with the policy capital as cash', async () => {
     const { agentId } = await agentWith('u_book_new', 'active', { cash: '1000', peak: '1000', dayStart: '1000', day: today() })
-    expect(dec((await bookRow(agentId, 'paper')).capitalUsd).eq(1000)).toBe(true)
+    expect(dec((await bookRow(agentId, 'paper')).cashUsd).eq(1000)).toBe(true)
     // The live book is opened by the first live run, at the capital the policy has then.
     await db.update(agents).set({ mode: 'auto', policy: defaultPolicy('conservative', 2_500) }).where(eq(agents.id, agentId))
     await runAgentTick(db, agentId, desk, 'scheduled')
-    const live = await bookRow(agentId, 'live')
-    expect(dec(live.capitalUsd).eq(2500)).toBe(true)
-    expect(dec(live.cashUsd).eq(2500)).toBe(true)
-  })
-
-  it('does not let a cut in paper and a raise in a live mode leave the live book with more than the capital', async () => {
-    // An automatic $2,500 agent whose live book holds $100 of cash and $2,400 of BTC.
-    const { userId, agentId } = await agentWith('u_book_raise', 'active', { cash: '2500', peak: '2500', dayStart: '2500', day: today() })
-    await db.update(agents).set({ mode: 'auto', policy: defaultPolicy('conservative', 2_500) }).where(eq(agents.id, agentId))
-    await db.update(ledgers).set({ capitalUsd: '2500' }).where(eq(ledgers.agentId, agentId))
-    await db.insert(ledgers).values({ agentId, ledger: 'live', cashUsd: '100', capitalUsd: '2500', peakEquityUsd: '2500', dayStartEquityUsd: '2500', dayStartDate: today() })
-    await db.insert(positions).values({ agentId, ledger: 'live', productId: 'BTC-USD', qty: '0.04', costUsd: '2400' })
-
-    expect(await saveAgentSettings(db, userId, agentId, settings('100', 'paper'))).toBe('saved')
-    expect(await saveAgentSettings(db, userId, agentId, settings('2500', 'auto'))).toBe('saved')
-
-    // The $100 the live book could not give back is still counted: $100 of cash and $2,400 of BTC is the $2,500.
-    const live = await bookRow(agentId, 'live')
-    expect(dec(live.cashUsd).eq(100)).toBe(true)
-    expect(dec(live.capitalUsd).eq(2500)).toBe(true)
+    expect(dec((await bookRow(agentId, 'live')).cashUsd).eq(2500)).toBe(true)
   })
 
   it('never refuses a switch to paper, even when the paper book is invested and was cut while idle', async () => {
@@ -290,19 +264,13 @@ describe('the capital each book is funded with', () => {
     await db.insert(positions).values({ agentId, ledger: 'paper', productId: 'BTC-USD', qty: '0.004', costUsd: '253' })
     await db.insert(ledgers).values({ agentId, ledger: 'live', cashUsd: '1000', capitalUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: today() })
     expect(await saveAgentSettings(db, userId, agentId, settings('200', 'auto'))).toBe('saved')
-    const cut = await bookRow(agentId, 'paper')
-    expect(dec(cut.cashUsd).eq(0)).toBe(true)
-    expect(dec(cut.capitalUsd).eq(253)).toBe(true)
+    expect(dec((await bookRow(agentId, 'paper')).cashUsd).eq(0)).toBe(true)
 
-    // Back to paper at a lower capital still: the paper book keeps what it cannot give back.
+    // Back to paper at a lower capital still: the paper book has no cash to give and keeps its position.
     expect(await saveAgentSettings(db, userId, agentId, settings('100', 'paper'))).toBe('saved')
     expect(await agentRow(agentId)).toMatchObject({ mode: 'paper', policy: { capitalUsd: '100' } })
-    const paperBook = await bookRow(agentId, 'paper')
-    expect(dec(paperBook.cashUsd).eq(0)).toBe(true)
-    expect(dec(paperBook.capitalUsd).eq(253)).toBe(true)
+    expect(dec((await bookRow(agentId, 'paper')).cashUsd).eq(0)).toBe(true)
     expect(await db.select().from(positions).where(and(eq(positions.agentId, agentId), eq(positions.ledger, 'paper')))).toHaveLength(1)
-    const live = await bookRow(agentId, 'live')
-    expect(dec(live.cashUsd).eq(100)).toBe(true)
-    expect(dec(live.capitalUsd).eq(100)).toBe(true)
+    expect(dec((await bookRow(agentId, 'live')).cashUsd).eq(100)).toBe(true)
   })
 })

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { PLATFORM_LIMITS } from '@/lib/trading/limits'
 import { dec } from '@/lib/trading/money'
-import { CAPITAL_OWED_MESSAGE, checkHalts, evaluateIntent } from '@/lib/trading/risk'
+import { checkHalts, evaluateIntent } from '@/lib/trading/risk'
 import { adjustedCodes, buy, context, failedCodes, NOW, portfolio, quote, sell } from './helpers'
 
 const LIVE_OK = { subscriptionActive: true, capitalWithinPlan: true, brokerConnected: true, brokerCanTrade: true, twoFactorEnabled: true, riskAcknowledged: true }
@@ -311,28 +311,23 @@ describe('evaluateIntent — what the plan covers', () => {
   })
 })
 
-describe('evaluateIntent — a book that holds more capital than the agent is set to', () => {
-  const owing = (over: Parameters<typeof context>[0] = {}) =>
-    context({ capitalOwedUsd: dec('0.01'), portfolio: portfolio(7_600, { 'BTC-USD': { qty: 0.04, cost: 2_400 } }), ...over })
-  const live = { ledger: 'live' as const, mode: 'auto' as const, live: LIVE_OK, exchangeAvailable: { usd: dec(10_000), base: { 'BTC-USD': dec('0.04') } } }
+describe('evaluateIntent — the position and exposure limits', () => {
+  // $20,000 of equity at a capital of $10,000 (balanced: 30% per position, 60% in all). The order caps are
+  // lifted so that only the two limits size the buy.
+  const over = { policyOver: { maxOrderUsd: '20000', maxDailyTurnoverUsd: '20000' }, sizingBaseUsd: dec(10_000) }
 
-  it('refuses every buy with one fixed message, on the paper book and on the live one', () => {
-    for (const c of [owing(), owing(live)]) {
-      const d = evaluateIntent(buy(500), c)
-      expect(d.approved).toBe(false)
-      expect(d.checks.filter((x) => x.outcome === 'fail')).toEqual([{ code: 'CAPITAL_OWED', outcome: 'fail', message: CAPITAL_OWED_MESSAGE }])
-    }
+  it('are fractions of the sizing base, not of the equity', () => {
+    const d = evaluateIntent(buy(5_000), context({ ...over, portfolio: portfolio(20_000) }))
+    expect(d.approved).toBe(true)
+    expect(d.checks.find((c) => c.code === 'POSITION_LIMIT')).toMatchObject({ outcome: 'adjusted', message: 'Position limit of 30%: reduced to $3000.00.' })
+    expect(dec(d.ticket!.notionalUsd).lte(3_000)).toBe(true)
   })
 
-  it('lets it sell', () => {
-    for (const c of [owing(), owing(live)]) {
-      expect(evaluateIntent(sell(500), c).approved).toBe(true)
-      expect(evaluateIntent(sell(1, 'BTC-USD', true), c).approved).toBe(true)
-    }
-  })
-
-  it('buys again once nothing is owed', () => {
-    expect(evaluateIntent(buy(500), owing({ capitalOwedUsd: dec(0) })).approved).toBe(true)
+  it('leave no room for a buy once the positions fill the exposure limit of the sizing base', () => {
+    // $6,000 of BTC is 60% of $10,000, though only 30% of the $20,000 the book is worth.
+    const d = evaluateIntent(buy(500, 'ETH-USD'), context({ ...over, portfolio: portfolio(14_000, { 'BTC-USD': { qty: 0.1, cost: 6_000 } }) }))
+    expect(d.approved).toBe(false)
+    expect(failedCodes(d.checks)).toEqual(['EXPOSURE_LIMIT'])
   })
 })
 

@@ -10,7 +10,7 @@ import { env } from '@/lib/env'
 import { CARET, direction, formatDateTime, formatPrice, formatUsd } from '@/lib/format'
 import { getMarketSnapshot } from '@/lib/markets/service'
 import { getDeskReport } from '@/lib/trading/desk'
-import { analystLine, capitalOwedLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
+import { analystLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
 import { isRiskAcknowledged } from '@/lib/trading/disclosure'
 import { ensureAgent, loadPortfolio, platformHalted, type DecisionCode } from '@/lib/trading/engine'
 import { capitalLimitUsd, RISK_PROFILES } from '@/lib/trading/limits'
@@ -85,7 +85,7 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
     platformHalted(db),
     loadPortfolio(db, agent.id, ledger),
     // A live book has no row until its first run; the desk then shows the capital it will open with.
-    db.select({ capitalUsd: ledgers.capitalUsd }).from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, ledger))),
+    db.select({ agentId: ledgers.agentId }).from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, ledger))),
     // A live order whose outcome is not settled yet holds back every new live order, sells included.
     db.select({ id: orders.id }).from(orders).where(and(eq(orders.agentId, agent.id), eq(orders.ledger, 'live'), eq(orders.status, 'submitted'))).limit(1),
     getMarketSnapshot().catch(() => null),
@@ -100,7 +100,6 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
   const prices = new Map([...(snapshot?.segments.crypto ?? []), ...(snapshot?.segments.metals ?? [])].map((q) => [q.symbol, q.price]))
   const book = deskBook({ opened: Boolean(opened), portfolio, capitalUsd: agent.policy.capitalUsd, prices })
   const notice = planNotice(agent, sub, { link, platformHalted: halted, unsettledLiveOrder: Boolean(unsettled) })
-  const owed = capitalOwedLine(opened, agent.policy.capitalUsd, book.equityUsd)
   const liveReady = plan.liveTrading && link.canTrade && user.twoFactorEnabled
   const linkState = linkStatus(link)
   // What the report was built without, and whether the AI analyst took part: fixed sentences, never the stored reason.
@@ -121,7 +120,6 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
           </div>
           {agent.status === 'halted' && <p className="sc-note sc-note--error">{HALT_MESSAGES[agent.haltReason as HaltReason] ?? 'The agent is halted.'}</p>}
           {notice && <p className="sc-note sc-note--warning">{notice}</p>}
-          {owed && <p className="sc-note sc-note--warning">{owed}</p>}
           {message && <p className={`sc-note sc-note--${message[1]}`} role="status">{message[0]}{decidedWhy ? ` ${decidedWhy}` : ''}</p>}
           {lastRun && <p className="sc-hero__run">{lastRunLine(lastRun)}</p>}
           <div className="sc-actions">

@@ -12,11 +12,10 @@
  *     whether what is left is still worth sending.
  *
  * Orders that reduce risk (sells) are never blocked by counters meant to stop
- * over-trading, by what the subscription covers, by capital the book still
- * owes back, nor by the two-factor and risk-acknowledgement prerequisites: a
- * daily cap, a lapsed payment, a downgrade, a cut in capital or a new
- * disclosure must not trap someone in a position. A live sell still needs the
- * Coinbase link with trade permission.
+ * over-trading, by what the subscription covers, nor by the two-factor and
+ * risk-acknowledgement prerequisites: a daily cap, a lapsed payment, a
+ * downgrade or a new disclosure must not trap someone in a position. A live
+ * sell still needs the Coinbase link with trade permission.
  */
 import { PLATFORM_LIMITS, TRADABLE_PRODUCTS } from './limits'
 import { bpsOf, ceilTo, dec, floorTo, formatTo, maxBig, minBig, pctOf, toDecimalString, usd, ZERO, type Big } from './money'
@@ -47,16 +46,14 @@ export interface RiskContext {
   live: LivePrerequisites
   policy: RiskPolicy
   portfolio: AgentPortfolio
-  /**
-   * What the book still owes against the capital setting; while it is above zero the book buys nothing, and it
-   * can always sell. After a mark with every holding priced: min(capital_usd - setting, max(equity - setting, 0)),
-   * with capital_usd after the mark's payment and the equity the higher of this mark's mid-price equity and the
-   * last one recorded, less the payment. Before a mark, or after one with a holding unpriced: the whole of
-   * capital_usd above the setting. Never below zero.
-   */
-  capitalOwedUsd: Big
   /** Portfolio marked at mid prices. */
   equityUsd: Big
+  /**
+   * What the position and exposure limits are fractions of: the lower of this mark's equity and the capital
+   * setting (see the allocator's `sizingBase`). Capital is a ceiling on the money at work, so a book worth more
+   * than the setting buys nothing beyond what the setting allows, and no quote can raise this above it.
+   */
+  sizingBaseUsd: Big
   positionValues: Record<string, Big | undefined>
   quotes: Record<string, TopOfBook | undefined>
   products: Record<string, ProductSpec | undefined>
@@ -115,9 +112,6 @@ export function buyingBlockedBy(live: Pick<LivePrerequisites, 'subscriptionActiv
   return null
 }
 
-/** Why a book that holds more capital than the agent is set to buys nothing. */
-export const CAPITAL_OWED_MESSAGE = 'Buying is off: this book holds more capital than you set, and the agent buys nothing until its sales have returned the difference.'
-
 export function evaluateIntent(intent: TradeIntent, ctx: RiskContext): RiskDecision {
   const checks: RiskCheck[] = []
   let failed = false
@@ -168,15 +162,6 @@ export function evaluateIntent(intent: TradeIntent, ctx: RiskContext): RiskDecis
     // A live-mode agent must never be evaluated against the paper book, or the reverse.
     fail('LIVE_PREREQUISITES', 'Ledger and mode disagree.')
     return reject()
-  }
-
-  // A cut in capital the book could not pay from its cash is returned from its sales, so until then it takes on nothing new.
-  if (isBuy) {
-    if (ctx.capitalOwedUsd.gt(0)) {
-      fail('CAPITAL_OWED', CAPITAL_OWED_MESSAGE)
-      return reject()
-    }
-    pass('CAPITAL_OWED', 'The book holds no more capital than the agent is set to.')
   }
 
   if (typeof intent.notionalUsd?.gt !== 'function' || !intent.notionalUsd.gt(0)) {
@@ -331,10 +316,10 @@ export function evaluateIntent(intent: TradeIntent, ctx: RiskContext): RiskDecis
   if (!limitTo('DAILY_TURNOVER', dec(ctx.policy.maxDailyTurnoverUsd).minus(ctx.today.buyTurnoverUsd), 'Daily buy turnover')) return reject()
 
   const positionValue = ctx.positionValues[productId] ?? ZERO
-  if (!limitTo('POSITION_LIMIT', ctx.equityUsd.times(pctOf(ctx.policy.maxPositionPct)).minus(positionValue), `Position limit of ${ctx.policy.maxPositionPct}%`)) return reject()
+  if (!limitTo('POSITION_LIMIT', ctx.sizingBaseUsd.times(pctOf(ctx.policy.maxPositionPct)).minus(positionValue), `Position limit of ${ctx.policy.maxPositionPct}%`)) return reject()
 
   const exposure = Object.values(ctx.positionValues).reduce<Big>((sum, v) => (v ? sum.plus(v) : sum), ZERO)
-  if (!limitTo('EXPOSURE_LIMIT', ctx.equityUsd.times(pctOf(ctx.policy.maxExposurePct)).minus(exposure), `Exposure limit of ${ctx.policy.maxExposurePct}%`)) return reject()
+  if (!limitTo('EXPOSURE_LIMIT', ctx.sizingBaseUsd.times(pctOf(ctx.policy.maxExposurePct)).minus(exposure), `Exposure limit of ${ctx.policy.maxExposurePct}%`)) return reject()
 
   // The ticket is sized at the limit price, so the most it can cost is its notional plus the fee.
   const costFactor = dec(1).plus(ctx.feeRate)

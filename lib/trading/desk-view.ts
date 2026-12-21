@@ -7,7 +7,7 @@ import { effectivePlan, type PlanId } from '@/lib/billing/plans'
 import type { ConnectionView } from '@/lib/coinbase/connection'
 import { formatDateTime, formatUsd } from '@/lib/format'
 import { instrumentById, instrumentBySymbol } from '@/lib/markets/instruments'
-import { dec, maxBig, minBig, ZERO } from './money'
+import { dec } from './money'
 import { buyingBlockedBy } from './risk'
 import type { AgentMode, AgentPortfolio, AgentStatus, Ledger } from './types'
 
@@ -29,8 +29,6 @@ export interface DeskBook {
    * the cash alone, labelled as cash and noted, so a missing price never reads as a loss.
    */
   headline: { figure: string; label: string | null; note: string | null }
-  /** The book's equity to two decimals when every holding has a price, else null. */
-  equityUsd: string | null
 }
 
 /**
@@ -46,10 +44,10 @@ export function deskBook(input: { opened: boolean; portfolio: AgentPortfolio; ca
     return { id, qty: p.qty.toFixed(), costUsd: Number(p.costUsd.toFixed(2)), valueUsd: price != null && Number.isFinite(price) ? Number(p.qty.toFixed()) * price : null }
   })
   if (holdings.some((h) => h.valueUsd == null)) {
-    return { cashUsd, holdings, headline: { figure: formatUsd(cashUsd), label: 'cash', note: 'Prices unavailable. Holdings are not counted.' }, equityUsd: null }
+    return { cashUsd, holdings, headline: { figure: formatUsd(cashUsd), label: 'cash', note: 'Prices unavailable. Holdings are not counted.' } }
   }
   const equity = Number(cashUsd) + holdings.reduce((sum, h) => sum + (h.valueUsd ?? 0), 0)
-  return { cashUsd, holdings, headline: { figure: formatUsd(equity), label: null, note: null }, equityUsd: equity.toFixed(2) }
+  return { cashUsd, holdings, headline: { figure: formatUsd(equity), label: null, note: null } }
 }
 
 /**
@@ -90,22 +88,6 @@ function sellLine(status: AgentStatus, { link, platformHalted, unsettledLiveOrde
   if (!link.linked || link.needsReauth || !link.canTrade) return 'The agent cannot sell until Coinbase is linked again.'
   if (unsettledLiveOrder) return 'The agent cannot sell until an earlier order is settled.'
   return 'The agent can still sell what it holds.'
-}
-
-/**
- * The warning for a book funded with more than the agent's capital: a cut its cash could not pay when it was
- * saved. Null when it holds the capital or less, or has no row yet (it opens at the capital).
- *
- * `equityUsd` is the book's equity when every holding is priced (else null). With it, the line promises no
- * more than the book holds above the capital, as the next mark works it out: the buy gate uses the same figure.
- * Without it, the line uses the funding alone.
- */
-export function capitalOwedLine(book: { capitalUsd: string } | undefined, policyCapitalUsd: string, equityUsd: string | null = null): string | null {
-  if (!book) return null
-  let owed = dec(book.capitalUsd).minus(policyCapitalUsd)
-  if (equityUsd != null) owed = minBig(owed, maxBig(dec(equityUsd).minus(policyCapitalUsd), ZERO))
-  if (!owed.gt(0)) return null
-  return `This book holds ${formatUsd(owed.round(2, 3).toFixed(2))} more than the capital you set. The agent buys nothing until its sales have returned it.`
 }
 
 const MODES: { value: AgentMode; label: string }[] = [

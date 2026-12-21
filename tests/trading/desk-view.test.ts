@@ -4,7 +4,7 @@
  * Coinbase link's state.
  */
 import { describe, expect, it } from 'vitest'
-import { analystLine, capitalOwedLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
+import { analystLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
 import { defaultPolicy } from '@/lib/trading/limits'
 import { dec } from '@/lib/trading/money'
 import type { AgentMode, AgentPortfolio, AgentStatus } from '@/lib/trading/types'
@@ -26,11 +26,6 @@ describe('the desk headline', () => {
       expect(book.headline).toEqual({ figure: '$747.00', label: 'cash', note: 'Prices unavailable. Holdings are not counted.' })
       expect(book.holdings[0]!.valueUsd).toBeNull()
     }
-  })
-
-  it('gives the equity for the capital line only when every holding has a price', () => {
-    expect(deskBook({ opened: true, portfolio: invested, capitalUsd: '1000', prices: new Map([['BTC-USD', 62_500]]) }).equityUsd).toBe('997.00')
-    expect(deskBook({ opened: true, portfolio: invested, capitalUsd: '1000', prices: new Map() }).equityUsd).toBeNull()
   })
 
   it('shows the capital as cash before the book has its first run, not $0.00', () => {
@@ -88,40 +83,6 @@ describe('the notice when the plan no longer covers a live agent', () => {
     expect(planNotice(live(2_500), { plan: 'pilot', status: 'active' }, canSell)).toBeNull()
     expect(planNotice(live(25_000, 'approval'), { plan: 'desk', status: 'trialing' }, canSell)).toBeNull()
     expect(planNotice(live(10_000, 'paper'), null, canSell)).toBeNull()
-  })
-})
-
-describe('the warning when the book holds more capital than the agent is set to', () => {
-  it('says how much the book is returning and that the agent buys nothing until its sales return it', () => {
-    expect(capitalOwedLine({ capitalUsd: '8000' }, '2500')).toBe(
-      'This book holds $5,500.00 more than the capital you set. The agent buys nothing until its sales have returned it.',
-    )
-  })
-
-  it('promises no more than the book is worth above the capital, when every holding is priced', () => {
-    // Funded with $20,000, worth $8,000, at a capital of $2,500: sales can return $5,500, not $17,500.
-    expect(capitalOwedLine({ capitalUsd: '20000' }, '2500', '8000')).toBe(
-      'This book holds $5,500.00 more than the capital you set. The agent buys nothing until its sales have returned it.',
-    )
-    // Worth more than its funding: the funding above the capital is what is owed.
-    expect(capitalOwedLine({ capitalUsd: '8000' }, '2500', '9000')).toBe(
-      'This book holds $5,500.00 more than the capital you set. The agent buys nothing until its sales have returned it.',
-    )
-    // Worth the capital or less: nothing is owed.
-    expect(capitalOwedLine({ capitalUsd: '8000' }, '2500', '2500')).toBeNull()
-    expect(capitalOwedLine({ capitalUsd: '8000' }, '2500', '1800')).toBeNull()
-  })
-
-  it('uses the funding alone when the equity is not known with every holding priced', () => {
-    expect(capitalOwedLine({ capitalUsd: '20000' }, '2500', null)).toBe(
-      'This book holds $17,500.00 more than the capital you set. The agent buys nothing until its sales have returned it.',
-    )
-  })
-
-  it('says nothing when the book holds the capital or less, or has not been opened', () => {
-    expect(capitalOwedLine({ capitalUsd: '2500' }, '2500')).toBeNull()
-    expect(capitalOwedLine({ capitalUsd: '2000' }, '2500')).toBeNull()
-    expect(capitalOwedLine(undefined, '2500')).toBeNull()
   })
 })
 

@@ -1,5 +1,5 @@
 import { defaultPolicy } from '@/lib/trading/limits'
-import { dec, ZERO, type Big } from '@/lib/trading/money'
+import { dec, minBig, ZERO, type Big } from '@/lib/trading/money'
 import type { RiskContext } from '@/lib/trading/risk'
 import type { AgentPortfolio, ProductSpec, RiskPolicy, TopOfBook, TradeIntent } from '@/lib/trading/types'
 
@@ -54,10 +54,11 @@ export function context(over: Partial<RiskContext> & { policyOver?: Partial<Risk
     policy,
     portfolio: pf,
     equityUsd: equity,
+    // As the engine sets it: the lower of the equity and the capital.
+    sizingBaseUsd: minBig(equity, dec(policy.capitalUsd)),
     positionValues,
     quotes,
     products: { 'BTC-USD': BTC, 'ETH-USD': ETH },
-    capitalOwedUsd: ZERO,
     today: { buyCount: 0, buyTurnoverUsd: ZERO },
     lastBuyAt: {},
     signalAsOf: new Date(NOW.getTime() - 30 * 60_000),
