@@ -15,6 +15,12 @@ import { authIpHeaders } from '@/lib/security/request'
 export const MIN_PASSWORD_LENGTH = 12
 /** A session younger than this may perform sensitive actions without re-entering the password. */
 export const FRESH_SESSION_SECONDS = 10 * 60
+/**
+ * Two-factor endpoints the app never calls. Each accepts a signed-in session plus the password and no code, so a
+ * stolen cookie and a known password could turn two-factor off (and get a fresh session that passes the go-live
+ * gate), read the authenticator secret back, or mint new backup codes. Switched off, they answer 404.
+ */
+export const DISABLED_TWO_FACTOR_PATHS = ['/two-factor/disable', '/two-factor/get-totp-uri', '/two-factor/generate-backup-codes']
 
 async function build() {
   const db = await getDb()
@@ -23,6 +29,7 @@ async function build() {
     baseURL: env.appUrl(),
     secret: env.authSecret(),
     trustedOrigins: [env.appUrl()],
+    disabledPaths: DISABLED_TWO_FACTOR_PATHS,
     database: drizzleAdapter(db, { provider: 'pg', schema: { user, session, account, verification, twoFactor: twoFactorTable, rateLimit } }),
     emailAndPassword: { enabled: true, minPasswordLength: MIN_PASSWORD_LENGTH, maxPasswordLength: 128, autoSignIn: true },
     session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600, freshAge: FRESH_SESSION_SECONDS },
