@@ -7,13 +7,13 @@ import { createHmac } from 'node:crypto'
 import { eq } from 'drizzle-orm'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import type { Db } from '@/lib/db/client'
-import { twoFactor, user } from '@/lib/db/schema'
+import { account, session, twoFactor, user } from '@/lib/db/schema'
 import { freshDb } from '../db/helpers'
 
 const h = vi.hoisted(() => ({ db: undefined as unknown }))
 vi.mock('@/lib/db/client', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/db/client')>()), getDb: async () => h.db }))
 
-import { DISABLED_TWO_FACTOR_PATHS, getAuth } from '@/lib/auth/server'
+import { DISABLED_PASSWORD_PATHS, DISABLED_TWO_FACTOR_PATHS, getAuth } from '@/lib/auth/server'
 
 /** The auth instance is built once per process. Each test builds its own on its own database, so rate limits start over. */
 const cached = globalThis as unknown as { __scAuth?: unknown }
@@ -115,5 +115,33 @@ describe('the second factor cannot be removed, read or reissued with the passwor
     expect(await res.text()).not.toMatch(/otpauth:|backupCodes/)
 
     expect(await stored()).toEqual(before)
+  })
+})
+
+describe('the password alone cannot change the password and mint a fresh session', () => {
+  it('switches off the password change the app never offers', () => {
+    expect(DISABLED_PASSWORD_PATHS).toEqual(['/change-password'])
+  })
+
+  it('POST /change-password from a stale session answers 404 and keeps the password, the session and its age', async () => {
+    const jar = await signedInWithTwoFactor()
+    const db = h.db as Db
+    const [u] = await db.select().from(user).where(eq(user.email, EMAIL))
+
+    // Age the session past the recent-sign-in window, as a stolen cookie would be.
+    const hourAgo = new Date(Date.now() - 3600_000)
+    await db.update(session).set({ createdAt: hourAgo }).where(eq(session.userId, u.id))
+    const sessionsBefore = await db.select({ id: session.id, token: session.token, createdAt: session.createdAt }).from(session).where(eq(session.userId, u.id))
+    const [credentialBefore] = await db.select({ password: account.password }).from(account).where(eq(account.userId, u.id))
+    const cookiesBefore = new Map(jar)
+
+    const res = await post(jar, '/change-password', { currentPassword: PASSWORD, newPassword: 'attacker-chosen-pass-1', revokeOtherSessions: true })
+    expect(res.status).toBe(404)
+
+    expect(jar).toEqual(cookiesBefore)
+    expect(await db.select({ id: session.id, token: session.token, createdAt: session.createdAt }).from(session).where(eq(session.userId, u.id))).toEqual(sessionsBefore)
+    expect(sessionsBefore.every((s) => s.createdAt.getTime() === hourAgo.getTime())).toBe(true)
+    expect(await db.select({ password: account.password }).from(account).where(eq(account.userId, u.id))).toEqual([credentialBefore])
+    expect((await stored()).twoFactorEnabled).toBe(true)
   })
 })

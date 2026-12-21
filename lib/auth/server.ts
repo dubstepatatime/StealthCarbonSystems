@@ -21,6 +21,12 @@ export const FRESH_SESSION_SECONDS = 10 * 60
  * gate), read the authenticator secret back, or mint new backup codes. Switched off, they answer 404.
  */
 export const DISABLED_TWO_FACTOR_PATHS = ['/two-factor/disable', '/two-factor/get-totp-uri', '/two-factor/generate-backup-codes']
+/**
+ * Password change, which the app never offers. It needs only a signed-in session and the current password, and with
+ * revokeOtherSessions it signs every other device out and hands back a brand-new session, so a stolen cookie and a
+ * known password would get a fresh session past the go-live gate and lock the owner out. Switched off, it answers 404.
+ */
+export const DISABLED_PASSWORD_PATHS = ['/change-password']
 
 async function build() {
   const db = await getDb()
@@ -29,7 +35,7 @@ async function build() {
     baseURL: env.appUrl(),
     secret: env.authSecret(),
     trustedOrigins: [env.appUrl()],
-    disabledPaths: DISABLED_TWO_FACTOR_PATHS,
+    disabledPaths: [...DISABLED_TWO_FACTOR_PATHS, ...DISABLED_PASSWORD_PATHS],
     database: drizzleAdapter(db, { provider: 'pg', schema: { user, session, account, verification, twoFactor: twoFactorTable, rateLimit } }),
     emailAndPassword: { enabled: true, minPasswordLength: MIN_PASSWORD_LENGTH, maxPasswordLength: 128, autoSignIn: true },
     session: { expiresIn: 7 * 24 * 3600, updateAge: 24 * 3600, freshAge: FRESH_SESSION_SECONDS },
