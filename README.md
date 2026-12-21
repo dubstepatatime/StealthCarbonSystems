@@ -22,7 +22,7 @@ pnpm check
 
 runs the type check and the test suite.
 
-`TEST_DATABASE_URL=postgres://… pnpm test:pg` runs `tests/postgres` (the locks between server instances, and the audit log's refusal to be changed) against a real Postgres server: it creates a throwaway database (the role must be allowed to create databases), migrates it, and drops it at the end.
+`TEST_DATABASE_URL=postgres://… pnpm test:pg` runs `tests/postgres` (the agent lease and claim, the desk rebuild, Stripe sync and Coinbase token-refresh locks across server instances, and the audit log's refusal to be changed) against a real Postgres server: it creates a throwaway database (the role must be allowed to create databases), migrates it, and drops it at the end.
 
 ## How a trade happens
 
@@ -32,7 +32,7 @@ runs the type check and the test suite.
 4. **Risk engine** — approves, shrinks or rejects each order. `lib/trading/risk.ts`
 5. **Broker** — paper (simulated fills on real quotes) or Coinbase (limit immediate-or-cancel). `lib/trading/engine.ts`
 
-The agent keeps its own book, so it never trades live with more than the capital it was given and never sells an asset it did not buy.
+The agent keeps its own book, so it never puts more than the capital you set to work and never sells an asset it did not buy. Gains above the capital stay as cash.
 
 ## Deploy
 

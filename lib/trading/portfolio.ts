@@ -3,8 +3,9 @@
  *
  * The agent keeps its own ledger of cash and positions, separate from whatever
  * else is in the user's exchange account. That is what guarantees it never
- * spends more than the capital it was given and never sells an asset it did
- * not buy.
+ * spends more than the cash its book holds and never sells an asset it did not
+ * buy. The capital setting caps the money at work: orders and targets are sized
+ * from the lower of the book's equity and the capital.
  */
 import { ZERO, type Big } from './money'
 import type { AgentPortfolio, Fill, Side } from './types'
