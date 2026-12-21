@@ -8,10 +8,9 @@ import { claimDueAgents, expireProposals, platformHalted, runAgentTick } from '@
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
 
-/** Time for running agents, counted from when the desk report is ready (building it can take half a minute). */
-const RUN_BUDGET_MS = 40_000
 /**
- * No new run starts this close to the platform's stop at maxDuration. That is room for a paper run or a live
+ * No new run starts this close to the platform's stop at maxDuration, counted from when the request arrived,
+ * however long the desk report took to build (it can take half a minute). That is room for a paper run or a live
  * run's usual few requests, not a guarantee: a live run that meets slow responses can still be stopped by the
  * platform. Its lease then expires after five minutes, and an order it sent stays unsettled until the next
  * live run settles it with Coinbase.
@@ -27,11 +26,10 @@ export async function GET(request: Request) {
   await expireProposals(db)
   if (await platformHalted(db)) return NextResponse.json({ halted: true })
   const desk = await getDeskReport(db)
-  const deadline = Math.min(Date.now() + RUN_BUDGET_MS, lastStart)
   const outcomes: Record<string, number> = {}
   // One agent at a time: an agent this invocation does not reach is never leased, so it stays
   // available to its owner and due for the next cron. Live agents and the longest overdue go first.
-  while (Date.now() < deadline) {
+  while (Date.now() < lastStart) {
     const [id] = await claimDueAgents(db, 1)
     if (!id) break
     const { outcome } = await runAgentTick(db, id, desk, 'scheduled')
