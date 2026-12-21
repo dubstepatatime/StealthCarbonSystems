@@ -165,7 +165,7 @@ describe('changing capital', () => {
     // The paper book bought $253 of BTC before the user went live; the live book is all cash.
     const { userId, agentId } = await agentWith('u_two_books', 'active', { cash: '747', peak: '1000', dayStart: '1000', day: today(), lastEquity: '1000' })
     await db.insert(positions).values({ agentId, ledger: 'paper', productId: 'BTC-USD', qty: '0.004', costUsd: '253' })
-    await db.insert(ledgers).values({ agentId, ledger: 'live', cashUsd: '1000', capitalUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: today() })
+    await db.insert(ledgers).values({ agentId, ledger: 'live', cashUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: today() })
 
     expect(await saveAgentSettings(db, userId, agentId, settings('200', 'auto'))).toBe('saved')
     expect(await agentRow(agentId)).toMatchObject({ mode: 'auto', policy: { capitalUsd: '200' } })
@@ -198,10 +198,9 @@ describe('a plan downgraded below the capital', () => {
   async function downgraded(name: string, liveCash: string) {
     const { userId, agentId } = await agentWith(name, 'active', { cash: '10000', peak: '10000', dayStart: '10000', day: today() })
     await db.update(agents).set({ mode: 'auto', policy: defaultPolicy('conservative', 10_000) }).where(eq(agents.id, agentId))
-    await db.update(ledgers).set({ capitalUsd: '10000' }).where(eq(ledgers.agentId, agentId))
-    await db.insert(ledgers).values({ agentId, ledger: 'live', cashUsd: liveCash, capitalUsd: '10000', peakEquityUsd: '10000', dayStartEquityUsd: '10000', dayStartDate: today() })
+    await db.insert(ledgers).values({ agentId, ledger: 'live', cashUsd: liveCash, peakEquityUsd: '10000', dayStartEquityUsd: '10000', dayStartDate: today() })
     await db.insert(positions).values({ agentId, ledger: 'live', productId: 'BTC-USD', qty: '0.1', costUsd: dec(10_000).minus(liveCash).toFixed() })
-    // Its last mark found it worth the $10,000 it is funded with.
+    // Its last mark found it worth $10,000.
     await db.insert(equitySnapshots).values({ agentId, ledger: 'live', at: new Date(Date.now() - DAY), equityUsd: '10000', cashUsd: liveCash })
     return { userId, agentId }
   }
@@ -262,7 +261,7 @@ describe('the books', () => {
     // A live $1,000 agent; its paper book bought $253 of BTC before it went live.
     const { userId, agentId } = await agentWith('u_book_paper', 'active', { cash: '747', peak: '1000', dayStart: '1000', day: today(), lastEquity: '1000' })
     await db.insert(positions).values({ agentId, ledger: 'paper', productId: 'BTC-USD', qty: '0.004', costUsd: '253' })
-    await db.insert(ledgers).values({ agentId, ledger: 'live', cashUsd: '1000', capitalUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: today() })
+    await db.insert(ledgers).values({ agentId, ledger: 'live', cashUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: today() })
     expect(await saveAgentSettings(db, userId, agentId, settings('200', 'auto'))).toBe('saved')
     expect(dec((await bookRow(agentId, 'paper')).cashUsd).eq(0)).toBe(true)
 

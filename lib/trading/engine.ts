@@ -53,7 +53,7 @@ export async function ensureAgent(db: Db, userId: string): Promise<Agent> {
 
 async function ensureLedger(db: Db, agent: Agent, ledger: Ledger) {
   const capital = agent.policy.capitalUsd
-  await db.insert(ledgers).values({ agentId: agent.id, ledger, cashUsd: capital, capitalUsd: capital, peakEquityUsd: capital, dayStartEquityUsd: capital, dayStartDate: utcDay(new Date()) }).onConflictDoNothing()
+  await db.insert(ledgers).values({ agentId: agent.id, ledger, cashUsd: capital, peakEquityUsd: capital, dayStartEquityUsd: capital, dayStartDate: utcDay(new Date()) }).onConflictDoNothing()
   const [row] = await db.select().from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, ledger)))
   return row!
 }

@@ -89,7 +89,7 @@ async function liveAgent(id: string, mode: AgentMode, held?: { qty: string; cost
   const agent = await ensureAgent(db, userId)
   await db.update(agents).set({ status: 'active', mode, riskAcknowledgedAt: new Date(), riskDisclosureVersion: RISK_DISCLOSURE_VERSION }).where(eq(agents.id, agent.id))
   const cash = dec(1000).minus(held?.costUsd ?? 0).toFixed()
-  await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: cash, capitalUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: today() })
+  await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: cash, peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: today() })
   if (held) await db.insert(positions).values({ agentId: agent.id, ledger: 'live', productId: 'BTC-USD', ...held })
   return { userId, agentId: agent.id }
 }

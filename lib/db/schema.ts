@@ -165,8 +165,6 @@ export const ledgers = pgTable(
       .references(() => agents.id, { onDelete: 'cascade' }),
     ledger: text('ledger').$type<Ledger>().notNull(),
     cashUsd: money('cash_usd').notNull(),
-    /** The capital this book is funded with: what it may manage, including cash it could not give back when capital was lowered. */
-    capitalUsd: money('capital_usd').notNull(),
     realizedPnlUsd: money('realized_pnl_usd').notNull().default('0'),
     peakEquityUsd: money('peak_equity_usd').notNull(),
     dayStartEquityUsd: money('day_start_equity_usd').notNull(),
