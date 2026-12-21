@@ -152,6 +152,19 @@ describe('a book whose equity rose above the capital', () => {
   })
 })
 
+describe('a book that holds more than the capital on a weak signal', () => {
+  it('keeps its position: the weight held is measured against the capital, not the equity', async () => {
+    // $2,500 of capital. $4,680 of cash and 0.004 BTC ($320): $5,000. BTC is 12.8% of the capital, under the 15% cap,
+    // so the hold band keeps it. Measured against the $5,000 equity it would be 6.4%, and about half would be sold.
+    const { agentId } = await owner('u_weak', { plan: 'pilot', mode: 'auto', capital: 2_500, cash: '4680', btc: '0.004' })
+
+    await runAgentTick(db, agentId, desk({ 'BTC-USD': 0.05 }), 'scheduled')
+    expect(sent).toEqual([])
+    expect(await ordersOf(agentId)).toEqual([])
+    expect((await heldUsd(agentId, 'BTC-USD')).eq(320)).toBe(true)
+  })
+})
+
 describe('a holding with no price', () => {
   it('turns buying off for the run, with one fixed note, and places no buy', async () => {
     // $2,500 of capital: $2,000 of cash and 0.1 ETH that the exchange no longer quotes, so it counts for nothing.
