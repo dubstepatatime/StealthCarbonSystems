@@ -144,6 +144,7 @@ export type RiskCheckCode =
   | 'EXCHANGE_BALANCE'
   | 'ORDER_SIZE_MIN'
   | 'PRICE_COLLAR'
+  | 'HOLDINGS_PRICED'
 
 export interface RiskCheck {
   code: RiskCheckCode

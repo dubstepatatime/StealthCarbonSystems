@@ -23,7 +23,9 @@ import { BTC, ETH, quote } from './helpers'
 /** The BTC mid price the fake exchange quotes. $80,000 unless a test moves it, so 0.1 BTC is worth $8,000. */
 let btcMid = 80_000
 const ETH_MID = 1_700
-const book = () => ({ 'BTC-USD': quote(btcMid - 10, btcMid + 10, { asOf: new Date() }), 'ETH-USD': quote(ETH_MID - 1, ETH_MID + 1, { asOf: new Date() }) })
+/** Whether the fake exchange quotes ETH. Always, unless a test drops the quote. */
+let ethQuoted = true
+const book = () => ({ 'BTC-USD': quote(btcMid - 10, btcMid + 10, { asOf: new Date() }), ...(ethQuoted && { 'ETH-USD': quote(ETH_MID - 1, ETH_MID + 1, { asOf: new Date() }) }) })
 const FEE = dec('0.006')
 const sent: { clientOrderId: string; side: string; productId: string }[] = []
 const coinbase: Broker = {
@@ -63,6 +65,7 @@ beforeAll(async () => {
 beforeEach(() => {
   sent.length = 0
   btcMid = 80_000
+  ethQuoted = true
 })
 
 const today = () => new Date().toISOString().slice(0, 10)
@@ -146,6 +149,25 @@ describe('a book whose equity rose above the capital', () => {
     expect(sent.map((s) => `${s.side} ${s.productId}`)).toEqual(['SELL BTC-USD', 'BUY ETH-USD'])
     // The rest stays as cash: the gains are not reinvested.
     expect(dec((await liveBook(agentId)).cashUsd).gt(2300)).toBe(true)
+  })
+})
+
+describe('a holding with no price', () => {
+  it('turns buying off for the run, with one fixed note, and places no buy', async () => {
+    // $2,500 of capital: $2,000 of cash and 0.1 ETH that the exchange no longer quotes, so it counts for nothing.
+    // The breakers measure from the $2,000 the book is marked at without it, so they do not trip.
+    const { userId, agentId } = await owner('u_unpriced', { plan: 'pilot', mode: 'auto', capital: 2_500, cash: '2000', eth: '0.1', peak: '2000', dayStart: '2000' })
+    ethQuoted = false
+
+    const run = await runAgentTick(db, agentId, desk({ 'BTC-USD': 1 }), 'scheduled')
+    expect(sent).toEqual([])
+    const buys = (await ordersOf(agentId)).filter((o) => o.side === 'BUY')
+    expect(buys.map((o) => o.status)).toEqual(['rejected'])
+    expect(buys[0]!.riskChecks!.filter((c) => c.outcome === 'fail').map((c) => c.code)).toEqual(['HOLDINGS_PRICED'])
+    const told = 'Buying is off this run: a holding has no price, so the money at work cannot be measured. 1 buy was not placed on this run. The agent can still sell what it holds.'
+    expect(run.summary.note).toBe(told)
+    const entries = await db.select().from(auditEvents).where(and(eq(auditEvents.userId, userId), eq(auditEvents.action, 'agent.buying.off')))
+    expect(entries.map((e) => e.summary)).toEqual([told])
   })
 })
 

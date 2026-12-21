@@ -37,9 +37,12 @@ export function context(over: Partial<RiskContext> & { policyOver?: Partial<Risk
   const pf = rest.portfolio ?? portfolio(10_000)
   const quotes = rest.quotes ?? { 'BTC-USD': quote(59_990, 60_010), 'ETH-USD': quote(1_699, 1_701) }
   const positionValues: Record<string, Big> = {}
+  // As the engine sets it: the holdings the quotes cannot price.
+  const unpricedHoldings: string[] = []
   let equity = pf.cashUsd
   for (const [id, pos] of Object.entries(pf.positions)) {
     const q = quotes[id]
+    if (!q && pos.qty.gt(0)) unpricedHoldings.push(id)
     const value = q ? pos.qty.times(q.bid.plus(q.ask).div(2)) : ZERO
     positionValues[id] = value
     equity = equity.plus(value)
@@ -57,6 +60,7 @@ export function context(over: Partial<RiskContext> & { policyOver?: Partial<Risk
     // As the engine sets it: the lower of the equity and the capital.
     sizingBaseUsd: minBig(equity, dec(policy.capitalUsd)),
     positionValues,
+    unpricedHoldings,
     quotes,
     products: { 'BTC-USD': BTC, 'ETH-USD': ETH },
     today: { buyCount: 0, buyTurnoverUsd: ZERO },

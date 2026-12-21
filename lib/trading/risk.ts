@@ -55,6 +55,11 @@ export interface RiskContext {
    */
   sizingBaseUsd: Big
   positionValues: Record<string, Big | undefined>
+  /**
+   * Holdings this mark could not price. They count for nothing in the equity, the sizing base and the exposure,
+   * so while any is left the money at work cannot be measured and every buy is refused. Sells go on.
+   */
+  unpricedHoldings: string[]
   quotes: Record<string, TopOfBook | undefined>
   products: Record<string, ProductSpec | undefined>
   today: {
@@ -267,6 +272,13 @@ export function evaluateIntent(intent: TradeIntent, ctx: RiskContext): RiskDecis
   }
 
   // ---- buys: every limit applies ---------------------------------------------
+  if (ctx.unpricedHoldings.length > 0) {
+    // A fixed sentence: it is shown to the owner and written to the audit log once per run.
+    fail('HOLDINGS_PRICED', 'Buying is off this run: a holding has no price, so the money at work cannot be measured.')
+    return reject()
+  }
+  pass('HOLDINGS_PRICED', 'Every holding has a price.')
+
   // Typed as a number or null, but it comes from the venue: anything else is treated as not reported.
   const change24hPct: unknown = quote.change24hPct
   if (typeof change24hPct !== 'number' || !Number.isFinite(change24hPct)) {

@@ -150,6 +150,7 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
     // Capital is a ceiling on the money at work: orders are sized from it whenever the book is worth more.
     sizingBaseUsd: sizingBase(valuation.equityUsd, agent.policy.capitalUsd),
     positionValues: valuation.values,
+    unpricedHoldings: valuation.unpriced,
     quotes,
     products,
     today: { buyCount, buyTurnoverUsd: turnover },
@@ -343,7 +344,7 @@ async function execute(db: Db, agent: Agent, ledger: Ledger, orderId: string, cl
 }
 
 /** The checks that turn buying off for a whole run while sells go on: said once per run, not once per order. */
-const BUYING_OFF: ReadonlySet<RiskCheckCode> = new Set(['LIVE_ENTITLEMENT'])
+const BUYING_OFF: ReadonlySet<RiskCheckCode> = new Set(['LIVE_ENTITLEMENT', 'HOLDINGS_PRICED'])
 
 export interface TickResult {
   outcome: 'ok' | 'no_trades' | 'skipped' | 'halted' | 'error'
@@ -412,7 +413,7 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
     const targets = targetWeights({ convictions, regime: desk.report.regime, policy: agent.policy, currentWeights: weightsOf(valuePortfolio(portfolio, mids).values, ctx.sizingBaseUsd) })
     const intents = planRebalance({ targets, portfolio, mids, policy: agent.policy, sizingBaseUsd: ctx.sizingBaseUsd })
     const runId = crypto.randomUUID()
-    /** Buys this run refused because the plan does not cover them, and the reason the risk engine gave. */
+    /** Buys this run refused by a check that turns buying off for the whole run, and the reason the risk engine gave. */
     let uncoveredBuys = 0
     let buyingOff: string | undefined
     /** Set once this run has closed the proposals an earlier run left open. */

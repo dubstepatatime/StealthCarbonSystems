@@ -331,6 +331,34 @@ describe('evaluateIntent — the position and exposure limits', () => {
   })
 })
 
+describe('evaluateIntent — a holding with no price', () => {
+  // ETH is held but not quoted, so it is valued at nothing: the money at work cannot be measured.
+  const unpriced = () =>
+    context({
+      portfolio: portfolio(5_000, { 'BTC-USD': { qty: 0.01, cost: 600 }, 'ETH-USD': { qty: 0.5, cost: 850 } }),
+      quotes: { 'BTC-USD': quote(59_990, 60_010) },
+    })
+
+  it('refuses every buy, with a fixed message', () => {
+    const d = evaluateIntent(buy(500), unpriced())
+    expect(d.approved).toBe(false)
+    expect(d.ticket).toBeNull()
+    expect(d.checks.filter((c) => c.outcome === 'fail')).toEqual([{ code: 'HOLDINGS_PRICED', outcome: 'fail', message: 'Buying is off this run: a holding has no price, so the money at work cannot be measured.' }])
+  })
+
+  it('still lets the agent sell what it can price', () => {
+    const d = evaluateIntent(sell(500), unpriced())
+    expect(d.approved).toBe(true)
+    expect(d.checks.some((c) => c.code === 'HOLDINGS_PRICED')).toBe(false)
+  })
+
+  it('lets buys through again once every holding is priced', () => {
+    const d = evaluateIntent(buy(500), context({ portfolio: portfolio(5_000, { 'BTC-USD': { qty: 0.01, cost: 600 }, 'ETH-USD': { qty: 0.5, cost: 850 } }) }))
+    expect(d.approved).toBe(true)
+    expect(d.checks.find((c) => c.code === 'HOLDINGS_PRICED')).toMatchObject({ outcome: 'pass' })
+  })
+})
+
 describe('checkHalts', () => {
   const policy = { dailyLossLimitPct: 3, maxDrawdownPct: 15 }
   it('is quiet inside the limits', () => {
