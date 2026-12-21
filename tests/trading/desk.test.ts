@@ -204,7 +204,7 @@ describe('getDeskReport', () => {
     expect(fake.historyCalls).toBe(1)
   })
 
-  it('builds one report when two server instances on the same database both find it stale', async () => {
+  it('builds one report when two handles on one embedded database, which runs transactions one at a time, both find it stale (the lock across server instances is tested in tests/postgres)', async () => {
     const other = connect() // a second handle: nothing in-process is shared with `db`
     const gate = deferred<History>()
     fake.history = () => gate.promise

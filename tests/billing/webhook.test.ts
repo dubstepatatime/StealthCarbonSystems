@@ -167,7 +167,7 @@ describe('Stripe webhook', () => {
     expect((await markerOf(evt.id))?.processedAt).toBeInstanceOf(Date)
   })
 
-  it('keeps the later read from Stripe when the same event is delivered twice at once', async () => {
+  it('keeps the later read from Stripe when the same event is delivered twice at once to one embedded database, which runs transactions one at a time (the lock across server instances is tested in tests/postgres)', async () => {
     const { userId, customerId, subId } = await customer('twice')
     const evt = event('customer.subscription.updated', customerId)
     // Stripe changes between the two reads; the first answer is the slow one.

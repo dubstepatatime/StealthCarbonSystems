@@ -72,10 +72,12 @@ export async function createPortal(db: Db, userId: string): Promise<string> {
  * Copy the customer's current subscription from Stripe into our table. Stripe is the source of truth,
  * so running this twice is harmless.
  *
- * The customer's row stays locked from before the read from Stripe until the write. Two syncs for one
- * customer (the same event delivered twice, or the burst of events a checkout produces) therefore run
- * one after the other, and the row ends up holding the later read. Without the lock the sync that read
- * first could write last and put an out-of-date status back.
+ * The customer's row is locked before the read from Stripe and stays locked until the transaction
+ * commits. Two syncs for one customer (the same event delivered twice, or the burst of events a checkout
+ * produces) therefore run one after the other, even on different server instances, and the row ends up
+ * holding the later read. Without the lock the sync that read first could write last and put an
+ * out-of-date status back. tests/postgres/billing.test.ts shows this on a real Postgres server; the
+ * embedded database of the default suite runs transactions one at a time, so it cannot.
  */
 export async function syncCustomer(db: Db, customerId: string): Promise<void> {
   const s = stripe()

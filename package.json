@@ -13,6 +13,7 @@
     "start": "next start",
     "typecheck": "tsc --noEmit --incremental false",
     "test": "vitest run",
+    "test:pg": "vitest run --config vitest.pg.config.mts",
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/migrate.ts",

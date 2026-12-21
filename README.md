@@ -22,6 +22,8 @@ pnpm check
 
 runs the type check and the test suite.
 
+`TEST_DATABASE_URL=postgres://… pnpm test:pg` runs `tests/postgres` (the locks between server instances, and the audit log's refusal to be changed) against a real Postgres server: it creates a throwaway database (the role must be allowed to create databases), migrates it, and drops it at the end.
+
 ## How a trade happens
 
 1. **Market data** — Coinbase (crypto, PAX Gold; real time) and Yahoo Finance (indices, metals futures; may be delayed). If Yahoo fails, gold and silver fall back to Coinbase Derivatives futures. `lib/markets`
