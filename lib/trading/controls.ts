@@ -14,7 +14,7 @@ import { audit } from '@/lib/security/audit'
 import { isRiskAcknowledged, RISK_DISCLOSURE_VERSION } from './disclosure'
 import { acquireLease, releaseLease } from './engine'
 import { defaultPolicy, parseRiskPolicy, PolicyError } from './limits'
-import { dec, maxBig, toDecimalString, ZERO, type Big } from './money'
+import { dec, maxBig, minBig, toDecimalString, ZERO, type Big } from './money'
 import type { AgentMode, Ledger, RiskPolicy, RiskProfile } from './types'
 
 const ledgerOf = (mode: AgentMode): Ledger => (mode === 'paper' ? 'paper' : 'live')
@@ -60,8 +60,10 @@ export interface SettingsChange {
 export type SettingsOutcome = 'saved' | 'busy' | 'capital' | 'invalid' | 'need-ack'
 
 /**
- * Save the agent's settings. Each book's cash moves by the change in capital: a raise adds the difference
- * to it; a cut takes the difference from it as far as its cash allows, and the rest is not owed. A save is
+ * Save the agent's settings. Each book's cash moves by the change in capital: a raise adds to it what brings
+ * the book's equity up to the new capital, never more than the raise, so a book that kept holdings through a
+ * cut its cash could not cover is not handed money that never existed; a cut takes the difference from it as
+ * far as its cash allows, and the rest is not owed. A save is
  * never refused because capital is in use: a book that holds more than the new capital is sized from the
  * capital (see the allocator's `sizingBase`), so the agent trims it toward targets sized from the capital,
  * buys nothing beyond them, and can always sell.
@@ -102,9 +104,6 @@ export async function saveAgentSettings(db: Db, userId: string, agentId: string,
       const books = delta.eq(0) ? [] : await tx.select().from(ledgers).where(eq(ledgers.agentId, agentId))
       for (const b of books) {
         const cash = dec(b.cashUsd)
-        // A raise in full; a cut as far as the cash allows.
-        const applied = maxBig(delta, cash.neg())
-        if (applied.eq(0)) continue
         const [last] = await tx
           .select({ equityUsd: equitySnapshots.equityUsd })
           .from(equitySnapshots)
@@ -112,6 +111,9 @@ export async function saveAgentSettings(db: Db, userId: string, agentId: string,
           .orderBy(desc(equitySnapshots.at), desc(equitySnapshots.id))
           .limit(1)
         const equity = last ? dec(last.equityUsd) : cash
+        // A raise as far as it brings the book up to the new capital; a cut as far as the cash allows.
+        const applied = delta.gt(0) ? minBig(delta, maxBig(dec(policy.capitalUsd).minus(equity), ZERO)) : maxBig(delta, cash.neg())
+        if (applied.eq(0)) continue
         const next = maxBig(equity.plus(applied), ZERO)
         // With no equity there is no ratio to keep; moving the baselines by the amount at least hides nothing.
         const rebased = (baseline: string) => (equity.gt(0) ? dec(baseline).times(next).div(equity) : maxBig(dec(baseline).plus(applied), ZERO))

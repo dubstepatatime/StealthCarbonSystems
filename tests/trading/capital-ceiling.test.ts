@@ -1,8 +1,9 @@
 /**
  * Capital is a ceiling on the money at work. Orders and targets are sized from the lower of the book's equity
  * and the capital setting, so a book holding more than the setting (after a cut, a downgrade or gains) trims to
- * targets sized from the setting and keeps the rest as cash. A save moves each book's cash by the change in the
- * setting as far as the cash allows and is never refused for capital in use. The circuit breakers keep measuring
+ * targets sized from the setting and keeps the rest as cash. A cut takes from each book's cash as far as the cash
+ * allows; a raise adds what brings the book up to the new setting, never more than the raise. A save is never
+ * refused for capital in use. The circuit breakers keep measuring
  * the book's true equity.
  */
 import { and, desc, eq, sql } from 'drizzle-orm'
@@ -201,17 +202,21 @@ describe('a cut in a live mode', () => {
 })
 
 describe('a raise', () => {
-  it('adds the difference to the cash, after a cut the cash could not cover', async () => {
-    // Pilot, automatic, $2,500 of capital: $100 of cash and 0.03 BTC ($2,400).
+  it('adds to the cash only what brings the book up to the new capital, after a cut the cash could not cover', async () => {
+    // Pilot, automatic, $2,500 of capital: $100 of cash and 0.03 BTC ($2,400), last marked at $2,500.
     const { userId, agentId } = await owner('u_raise', { plan: 'pilot', mode: 'auto', capital: 2_500, cash: '100', btc: '0.03' })
-    // To paper at $100: the live book gives up the $100 of cash it has; the rest of the cut is not owed.
+    await markedAt(agentId, '2500', '100')
+    // To paper at $100: the live book gives up the $100 of cash it has; the rest of the cut is not owed. It is worth $2,400.
     expect(await saveAgentSettings(db, userId, agentId, settings('100', 'paper'))).toBe('saved')
     expect(dec((await liveBook(agentId)).cashUsd).eq(0)).toBe(true)
+    expect(dec((await lastSnapshot(agentId)).equityUsd).eq(2400)).toBe(true)
     expect(dec((await paperBook(agentId)).cashUsd).eq(100)).toBe(true)
-    // Back to $2,500 live: each book's cash grows by the $2,400 raise.
+    // Back to $2,500 live: $100 brings the live book up to the capital, so that is all it gets of the $2,400 raise.
+    // The paper book, all cash at $100, gets the whole raise.
     expect(await saveAgentSettings(db, userId, agentId, settings('2500', 'auto'))).toBe('saved')
     const raised = await liveBook(agentId)
-    expect(dec(raised.cashUsd).eq(2400)).toBe(true)
+    expect(dec(raised.cashUsd).eq(100)).toBe(true)
+    expect(dec((await lastSnapshot(agentId)).equityUsd).eq(2500)).toBe(true)
     expect(dec((await paperBook(agentId)).cashUsd).eq(2500)).toBe(true)
   })
 
