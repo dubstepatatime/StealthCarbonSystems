@@ -60,15 +60,18 @@ export interface SettingsChange {
 export type SettingsOutcome = 'saved' | 'busy' | 'capital-in-use' | 'capital' | 'invalid' | 'need-ack'
 
 /**
- * Save the agent's settings. A change of capital is added to or taken from the cash of every book.
+ * Save the agent's settings. Each book records the capital it is funded with, and every save moves each
+ * book's cash by the difference between the new capital and that book's own, even when the capital is
+ * unchanged: a book that could not give back all of an earlier cut still owes the rest.
  *
  * The capital limit depends on the mode being saved (see `capitalLimitUsd`), so an owner whose capital is
  * above a downgraded plan's live limit can still switch to paper, or lower capital, instead of having every
  * save refused.
  *
- * Only the active book, the one the saved mode trades, can refuse it: capital cannot take out more
- * cash than that book holds. The other book takes what it can and stops at zero cash, so positions
- * left on a book that no longer trades never block the owner.
+ * Only the live book, when a live mode is saved, can refuse it: real money may not be left managing more
+ * than the capital, so a save that would take out more cash than the live book holds changes nothing.
+ * Every other book takes what it can and stops at zero cash, and keeps the rest of its funding on record.
+ * Paper is simulated, so a switch to paper is never refused.
  *
  * A capital change is not a profit or a loss. Each book's peak and day-start equity are scaled by the
  * same factor as its equity, which keeps the drawdown and the day's loss exactly where they were, and
@@ -97,31 +100,31 @@ export async function saveAgentSettings(db: Db, userId: string, agentId: string,
       const acknowledged = isRiskAcknowledged(current)
       const taken = !acknowledged && change.acknowledge
       if (change.mode !== 'paper' && !acknowledged && !taken) return 'need-ack'
-      const delta = dec(policy.capitalUsd).minus(current.policy.capitalUsd)
-      if (!delta.eq(0)) {
-        const books = await tx.select().from(ledgers).where(eq(ledgers.agentId, agentId))
-        const active = ledgerOf(change.mode)
-        if (books.some((b) => b.ledger === active && dec(b.cashUsd).plus(delta).lt(0))) return 'capital-in-use'
-        for (const b of books) {
-          const cash = dec(b.cashUsd)
-          const applied = maxBig(delta, cash.neg())
-          if (applied.eq(0)) continue
-          const [last] = await tx
-            .select({ equityUsd: equitySnapshots.equityUsd })
-            .from(equitySnapshots)
-            .where(and(eq(equitySnapshots.agentId, agentId), eq(equitySnapshots.ledger, b.ledger)))
-            .orderBy(desc(equitySnapshots.at), desc(equitySnapshots.id))
-            .limit(1)
-          const equity = last ? dec(last.equityUsd) : cash
-          const next = maxBig(equity.plus(applied), ZERO)
-          // With no equity there is no ratio to keep; moving the baselines by the amount at least hides nothing.
-          const rebased = (baseline: string) => (equity.gt(0) ? dec(baseline).times(next).div(equity) : maxBig(dec(baseline).plus(applied), ZERO))
-          await tx
-            .update(ledgers)
-            .set({ cashUsd: stored(cash.plus(applied)), peakEquityUsd: stored(rebased(b.peakEquityUsd)), dayStartEquityUsd: stored(rebased(b.dayStartEquityUsd)) })
-            .where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, b.ledger)))
-          if (last) await tx.insert(equitySnapshots).values({ agentId, ledger: b.ledger, at: now, equityUsd: stored(next), cashUsd: stored(cash.plus(applied)) })
-        }
+      const capital = dec(policy.capitalUsd)
+      const books = await tx.select().from(ledgers).where(eq(ledgers.agentId, agentId))
+      // The live book, saved in a live mode, takes the change in full or not at all.
+      const strict = (b: (typeof books)[number]) => change.mode !== 'paper' && b.ledger === 'live'
+      if (books.some((b) => strict(b) && dec(b.cashUsd).plus(capital.minus(b.capitalUsd)).lt(0))) return 'capital-in-use'
+      for (const b of books) {
+        const cash = dec(b.cashUsd)
+        const delta = capital.minus(b.capitalUsd)
+        const applied = strict(b) ? delta : maxBig(delta, cash.neg())
+        if (applied.eq(0)) continue
+        const [last] = await tx
+          .select({ equityUsd: equitySnapshots.equityUsd })
+          .from(equitySnapshots)
+          .where(and(eq(equitySnapshots.agentId, agentId), eq(equitySnapshots.ledger, b.ledger)))
+          .orderBy(desc(equitySnapshots.at), desc(equitySnapshots.id))
+          .limit(1)
+        const equity = last ? dec(last.equityUsd) : cash
+        const next = maxBig(equity.plus(applied), ZERO)
+        // With no equity there is no ratio to keep; moving the baselines by the amount at least hides nothing.
+        const rebased = (baseline: string) => (equity.gt(0) ? dec(baseline).times(next).div(equity) : maxBig(dec(baseline).plus(applied), ZERO))
+        await tx
+          .update(ledgers)
+          .set({ cashUsd: stored(cash.plus(applied)), capitalUsd: stored(dec(b.capitalUsd).plus(applied)), peakEquityUsd: stored(rebased(b.peakEquityUsd)), dayStartEquityUsd: stored(rebased(b.dayStartEquityUsd)) })
+          .where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, b.ledger)))
+        if (last) await tx.insert(equitySnapshots).values({ agentId, ledger: b.ledger, at: now, equityUsd: stored(next), cashUsd: stored(cash.plus(applied)) })
       }
       await tx
         .update(agents)

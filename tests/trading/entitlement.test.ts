@@ -63,7 +63,7 @@ async function liveAgent(id: string, sub: { plan: 'pilot' | 'desk'; status: stri
   const agent = await ensureAgent(db, userId)
   await db.update(agents).set({ status: 'active', mode: 'auto', riskAcknowledgedAt: new Date(), riskDisclosureVersion: RISK_DISCLOSURE_VERSION, policy: defaultPolicy('conservative', capitalUsd) }).where(eq(agents.id, agent.id))
   const today = new Date().toISOString().slice(0, 10)
-  await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: String(capitalUsd - 60), peakEquityUsd: String(capitalUsd), dayStartEquityUsd: String(capitalUsd), dayStartDate: today })
+  await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: String(capitalUsd - 60), capitalUsd: String(capitalUsd), peakEquityUsd: String(capitalUsd), dayStartEquityUsd: String(capitalUsd), dayStartDate: today })
   await db.insert(positions).values({ agentId: agent.id, ledger: 'live', productId: 'BTC-USD', qty: '0.001', costUsd: '60' })
   return { userId, agentId: agent.id }
 }

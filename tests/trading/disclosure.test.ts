@@ -59,7 +59,7 @@ async function liveAgent(id: string, version: string) {
   await db.insert(coinbaseConnections).values({ userId, coinbaseUserId: `cb_${id}`, scopes: 'wallet:buys:create wallet:sells:create', accessTokenEnc: 'sealed', accessExpiresAt: new Date(Date.now() + 3_600_000) })
   const agent = await ensureAgent(db, userId)
   await db.update(agents).set({ status: 'active', mode: 'auto', riskAcknowledgedAt: ACKNOWLEDGED_AT, riskDisclosureVersion: version }).where(eq(agents.id, agent.id))
-  await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: new Date().toISOString().slice(0, 10) })
+  await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: '1000', capitalUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: new Date().toISOString().slice(0, 10) })
   return { userId, agentId: agent.id }
 }
 const agentRow = async (agentId: string) => (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!

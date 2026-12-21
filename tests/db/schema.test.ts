@@ -19,7 +19,7 @@ describe('schema', () => {
   it('stores money as exact decimal strings', async () => {
     const userId = await seedUser(db, 'u_money')
     const [agent] = await db.insert(agents).values({ userId, policy: defaultPolicy('balanced', 1000) }).returning()
-    await db.insert(ledgers).values({ agentId: agent!.id, ledger: 'paper', cashUsd: '1000.123456789012345678', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: '2026-11-26' })
+    await db.insert(ledgers).values({ agentId: agent!.id, ledger: 'paper', cashUsd: '1000.123456789012345678', capitalUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: '2026-11-26' })
     const [row] = await db.select().from(ledgers).where(eq(ledgers.agentId, agent!.id))
     expect(row!.cashUsd).toBe('1000.123456789012345678')
     expect(typeof row!.cashUsd).toBe('string')
@@ -37,7 +37,7 @@ describe('schema', () => {
   it('never lets cash or a quantity go negative', async () => {
     const userId = await seedUser(db, 'u_neg')
     const [agent] = await db.insert(agents).values({ userId, policy: defaultPolicy('balanced', 1000) }).returning()
-    await expect(db.insert(ledgers).values({ agentId: agent!.id, ledger: 'paper', cashUsd: '-1', peakEquityUsd: '0', dayStartEquityUsd: '0', dayStartDate: '2026-11-26' })).rejects.toThrow()
+    await expect(db.insert(ledgers).values({ agentId: agent!.id, ledger: 'paper', cashUsd: '-1', capitalUsd: '0', peakEquityUsd: '0', dayStartEquityUsd: '0', dayStartDate: '2026-11-26' })).rejects.toThrow()
     await expect(db.insert(positions).values({ agentId: agent!.id, ledger: 'paper', productId: 'BTC-USD', qty: '-0.1', costUsd: '0' })).rejects.toThrow()
   })
 
@@ -64,7 +64,7 @@ describe('schema', () => {
   it("removes a person's data when their account is deleted, and keeps the audit trail", async () => {
     const userId = await seedUser(db, 'u_del')
     const [agent] = await db.insert(agents).values({ userId, policy: defaultPolicy('balanced', 1000) }).returning()
-    await db.insert(ledgers).values({ agentId: agent!.id, ledger: 'paper', cashUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: '2026-11-26' })
+    await db.insert(ledgers).values({ agentId: agent!.id, ledger: 'paper', cashUsd: '1000', capitalUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: '2026-11-26' })
     await db.insert(auditEvents).values({ actor: 'user', userId, action: 'account.created', summary: 'Account created.' })
     await db.delete(user).where(eq(user.id, userId))
     expect(await db.select().from(agents).where(eq(agents.userId, userId))).toHaveLength(0)

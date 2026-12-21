@@ -211,7 +211,7 @@ describe('unlinking or relinking while a run holds the agent (lease-01)', () => 
     await saveConnection(db, userId, tokenSet(id, HOUR), account)
     const agent = await ensureAgent(db, userId)
     await db.update(agents).set({ mode: 'auto' }).where(eq(agents.id, agent.id))
-    await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: '940', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: '2026-12-21' })
+    await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: '940', capitalUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: '2026-12-21' })
     await db.insert(positions).values({ agentId: agent.id, ledger: 'live', productId: 'BTC-USD', qty: '0.001', costUsd: '60' })
     return { userId, agentId: agent.id }
   }
