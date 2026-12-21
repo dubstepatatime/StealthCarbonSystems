@@ -32,6 +32,7 @@ vi.mock('@/lib/coinbase/connection', async (original) => ({
 }))
 
 const { createCoinbaseBroker, fetchBalances, readOrder } = await import('@/lib/coinbase/api')
+const { disconnect } = await import('@/lib/coinbase/connection')
 const { ensureAgent, runAgentTick } = await import('@/lib/trading/engine')
 
 type Reply = { status?: number; body?: unknown } | Error
@@ -43,7 +44,7 @@ const timedOut = () => new DOMException('The operation was aborted due to timeou
 let exchange: {
   accounts: (nth: number, cursor: string | null) => Reply
   create: (body: CreateBody) => Reply
-  order: (id: string) => Reply
+  order: (id: string) => Reply | Promise<Reply>
   list: (query: URLSearchParams) => Reply
 }
 interface CreateBody {
@@ -84,7 +85,7 @@ beforeEach(() => {
       lastCreate = JSON.parse(String(init!.body)) as CreateBody
       reply = exchange.create(lastCreate)
     } else if (url.pathname === '/api/v3/brokerage/orders/historical/batch') reply = exchange.list(url.searchParams)
-    else if (url.pathname.startsWith('/api/v3/brokerage/orders/historical/')) reply = exchange.order(decodeURIComponent(url.pathname.split('/').pop()!))
+    else if (url.pathname.startsWith('/api/v3/brokerage/orders/historical/')) reply = await exchange.order(decodeURIComponent(url.pathname.split('/').pop()!))
     else throw new Error(`Unexpected request: ${method} ${url.pathname}`)
     if (reply instanceof Error) throw reply
     return new Response(JSON.stringify(reply.body ?? {}), { status: reply.status ?? 200 })
@@ -444,5 +445,61 @@ describe('reading balances', () => {
     exchange.accounts = () => ({ body: { accounts: [account('USD', '100')], has_more: true, cursor: '' } })
 
     await expect(fetchBalances('token-1')).rejects.toThrow(/no cursor/)
+  })
+})
+
+describe('unlinking Coinbase with live orders open (lease-01)', () => {
+  it('closes an unsettled live order and a waiting live proposal with their reasons, and the next live run is not blocked', async () => {
+    const { userId, agentId } = await liveAgent('u_unlink_open')
+    const sent = await unsettled(agentId, userId, { clientOrderId: 'sc-unlinked-sent', exchangeOrderId: 'ex-unlinked-sent', minutesAgo: 30 })
+    const [proposal] = await db
+      .insert(orders)
+      .values({ agentId, userId, ledger: 'live', clientOrderId: 'sc-unlinked-proposal', productId: 'ETH-USD', side: 'BUY', status: 'awaiting_approval', notionalUsd: '50', reason: 'test', riskChecks: [], expiresAt: new Date(Date.now() + 3_600_000) })
+      .returning()
+
+    expect(await disconnect(db, userId)).toBe('unlinked')
+
+    const closed = await ordersOf(agentId)
+    expect(closed.find((o) => o.id === sent.id)).toMatchObject({ status: 'cancelled', error: 'Closed when the Coinbase link was removed; check that Coinbase account for the outcome.', completedAt: expect.any(Date) })
+    expect(closed.find((o) => o.id === proposal!.id)).toMatchObject({ status: 'expired', error: 'Expired when the Coinbase link was removed.', completedAt: expect.any(Date) })
+    const entries = await db.select().from(auditEvents).where(and(eq(auditEvents.userId, userId), eq(auditEvents.action, 'agent.orders.closed')))
+    expect(entries).toHaveLength(1)
+    expect(entries[0]!.metadata).toEqual({ closedOrders: 1, expiredProposals: 1 })
+    expect(entries[0]!.summary).toBe('The Coinbase link was removed. Closed 1 live order the agent can no longer settle; check that Coinbase account for the outcome. Expired 1 live proposal.')
+    // The live book is gone, the agent is back on paper, and unlinking let go of the agent.
+    expect(await db.select().from(ledgers).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live')))).toEqual([])
+    expect((await db.select().from(agents).where(eq(agents.id, agentId)))[0]).toMatchObject({ mode: 'paper', leaseUntil: null })
+
+    // Linked again, to an account that has never heard of the old order, and trading live again.
+    await db.insert(coinbaseConnections).values({ userId, coinbaseUserId: 'cb_u_unlink_open_2', scopes: 'wallet:buys:create wallet:sells:create', accessTokenEnc: 'sealed', accessExpiresAt: new Date(Date.now() + 3_600_000) })
+    await db.update(agents).set({ mode: 'auto' }).where(eq(agents.id, agentId))
+    const fill = exchange.order
+    exchange.order = (id) => (id === 'ex-unlinked-sent' ? { status: 404 } : fill(id))
+
+    const run = await runAgentTick(db, agentId, desk({ 'BTC-USD': 1 }), 'scheduled')
+    expect(run).toMatchObject({ outcome: 'ok', summary: { approved: 1, filled: 1 } })
+    expect(requests.filter((r) => r.path.includes('ex-unlinked-sent'))).toEqual([])
+  })
+})
+
+describe('a fill whose live book was removed while the order was out (lease-01)', () => {
+  it('is not booked: the booking throws, and no position is written', async () => {
+    const { agentId } = await liveAgent('u_book_removed')
+    const fill = exchange.order
+    // The status read after sending is the last step before booking. The live book goes first.
+    exchange.order = async (id) => {
+      await db.delete(ledgers).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live')))
+      return fill(id)
+    }
+
+    const run = await runAgentTick(db, agentId, desk({ 'BTC-USD': 1 }), 'scheduled')
+
+    expect(run).toMatchObject({ outcome: 'error', summary: { filled: 0, note: 'No order was recorded as filled.' }, error: 'The live book no longer exists, so this fill was not booked.' })
+    expect(created()).toHaveLength(1)
+    expect(await held(agentId)).toEqual([])
+    expect(await db.select().from(ledgers).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live')))).toEqual([])
+    const [order] = await ordersOf(agentId)
+    expect(order).toMatchObject({ status: 'submitted', completedAt: null })
+    expect(await audited(order!.id, 'agent.order.filled')).toEqual([])
   })
 })

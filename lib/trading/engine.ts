@@ -37,17 +37,8 @@ export async function platformHalted(db: Db): Promise<boolean> {
   return flag?.value === true
 }
 
-/**
- * The per-agent execution lock. Scheduled runs, manual runs, approvals and
- * capital changes all take it, so only one of them touches an agent's book at a time.
- */
-export async function acquireLease(db: Db, agentId: string, now = new Date()): Promise<boolean> {
-  const [row] = await db.update(agents).set({ leaseUntil: new Date(now.getTime() + 5 * 60_000) }).where(and(eq(agents.id, agentId), or(isNull(agents.leaseUntil), lt(agents.leaseUntil, now)))).returning({ id: agents.id })
-  return Boolean(row)
-}
-export async function releaseLease(db: Db, agentId: string): Promise<void> {
-  await db.update(agents).set({ leaseUntil: null }).where(eq(agents.id, agentId))
-}
+/** The per-agent execution lock, in its own module so the Coinbase link can take it too. */
+export { acquireLease, releaseLease } from './lease'
 
 /** The user's agent, created on first use: paused, paper mode, conservative limits. */
 export async function ensureAgent(db: Db, userId: string): Promise<Agent> {
@@ -75,7 +66,13 @@ export async function loadPortfolio(db: Db, agentId: string, ledger: Ledger): Pr
 
 async function savePortfolio(db: DbOrTx, agentId: string, ledger: Ledger, before: AgentPortfolio, after: AgentPortfolio, realized: Big) {
   await db.transaction(async (tx) => {
-    await tx.update(ledgers).set({ cashUsd: toDecimalString(after.cashUsd), realizedPnlUsd: sql`${ledgers.realizedPnlUsd} + ${toDecimalString(realized)}` }).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, ledger)))
+    const [book] = await tx
+      .update(ledgers)
+      .set({ cashUsd: toDecimalString(after.cashUsd), realizedPnlUsd: sql`${ledgers.realizedPnlUsd} + ${toDecimalString(realized)}` })
+      .where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, ledger)))
+      .returning({ agentId: ledgers.agentId })
+    // The book was removed, as the live one is when the Coinbase link is: a fill is never booked into a book that no longer exists.
+    if (!book) throw new Error(`The ${ledger} book no longer exists, so this fill was not booked.`)
     for (const id of new Set([...Object.keys(before.positions), ...Object.keys(after.positions)])) {
       const p = after.positions[id]
       if (!p) await tx.delete(positions).where(and(eq(positions.agentId, agentId), eq(positions.ledger, ledger), eq(positions.productId, id)))
@@ -221,7 +218,8 @@ const STATUS_OF: Record<PlaceOrderResult['status'], OrderStatus> = { filled: 'fi
  *
  * One transaction, and only while the row is still `submitted`. Sending and reconciling both book through
  * here, and reconciling asks about the same order again on every run, so this is what keeps a fill from
- * being booked twice: a crash cannot leave the book changed and the order still unsettled.
+ * being booked twice: a crash cannot leave the book changed and the order still unsettled. It throws, and
+ * books nothing, when the book itself is gone.
  */
 async function record(db: Db, agent: Agent, ledger: Ledger, order: { id: string; productId: string; side: Side }, result: PlaceOrderResult, portfolio: AgentPortfolio): Promise<Sent> {
   let next = portfolio

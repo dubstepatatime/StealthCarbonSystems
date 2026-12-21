@@ -7,10 +7,11 @@
  */
 import 'server-only'
 import { and, eq, lt, or, sql } from 'drizzle-orm'
-import type { Db } from '@/lib/db/client'
-import { agents, coinbaseConnections, ledgers, oauthStates, positions } from '@/lib/db/schema'
+import type { Db, DbOrTx } from '@/lib/db/client'
+import { agents, coinbaseConnections, ledgers, oauthStates, orders, positions } from '@/lib/db/schema'
 import { open, seal, sha256 } from '@/lib/security/crypto'
 import { audit } from '@/lib/security/audit'
+import { acquireLease, releaseLease } from '@/lib/trading/lease'
 import { canTrade, OAuthError, refreshTokens, REQUESTED_SCOPES, revokeGrant, startAuthorization, type TokenSet } from './oauth'
 
 const aad = (userId: string, kind: 'access' | 'refresh') => `coinbase:${kind}:${userId}`
@@ -67,19 +68,51 @@ export async function getConnectionView(db: Db, userId: string): Promise<Connect
   return { linked: true, canTrade: !needsReauth && canTrade(scopes), needsReauth, renewal, scopes }
 }
 
+/** Kept on a live order still unsettled when the link it was sent through is removed. */
+const CLOSED_ON_UNLINK = 'Closed when the Coinbase link was removed; check that Coinbase account for the outcome.'
+/** Kept on a live proposal still waiting when the link is removed. */
+const EXPIRED_ON_UNLINK = 'Expired when the Coinbase link was removed.'
+
+const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`
+
 /**
  * Forget the live book and return the agent to paper mode. The live book
  * records what the agent bought in one specific Coinbase account; it means
  * nothing for a different account, or once the link is gone.
+ *
+ * Live orders still unsettled were sent through the link being removed, so the agent can no longer
+ * find out what became of them: they are closed, with a reason that points the owner to that account,
+ * and so never block a later live run. Live proposals still waiting are expired.
+ *
+ * The caller holds the agent's lease, inside the transaction that changes the link.
  */
-export async function resetLiveBook(db: Db, userId: string): Promise<void> {
-  const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.userId, userId))
-  if (!agent) return
-  await db.transaction(async (tx) => {
-    await tx.delete(positions).where(and(eq(positions.agentId, agent.id), eq(positions.ledger, 'live')))
-    await tx.delete(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, 'live')))
-    await tx.update(agents).set({ mode: 'paper' }).where(eq(agents.id, agent.id))
-  })
+async function resetLiveBook(tx: DbOrTx, agentId: string, userId: string, now = new Date()): Promise<void> {
+  const live = and(eq(orders.agentId, agentId), eq(orders.ledger, 'live'))
+  const closed = await tx.update(orders).set({ status: 'cancelled', error: CLOSED_ON_UNLINK, completedAt: now }).where(and(live, eq(orders.status, 'submitted'))).returning({ id: orders.id })
+  const expired = await tx.update(orders).set({ status: 'expired', error: EXPIRED_ON_UNLINK, completedAt: now }).where(and(live, eq(orders.status, 'awaiting_approval'))).returning({ id: orders.id })
+  await tx.delete(positions).where(and(eq(positions.agentId, agentId), eq(positions.ledger, 'live')))
+  await tx.delete(ledgers).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live')))
+  await tx.update(agents).set({ mode: 'paper' }).where(eq(agents.id, agentId))
+  if (!closed.length && !expired.length) return
+  const said = ['The Coinbase link was removed.']
+  if (closed.length) said.push(`Closed ${counted(closed.length, 'live order', 'live orders')} the agent can no longer settle; check that Coinbase account for the outcome.`)
+  if (expired.length) said.push(`Expired ${counted(expired.length, 'live proposal', 'live proposals')}.`)
+  await audit(tx, { userId, actor: 'system', action: 'agent.orders.closed', targetType: 'agent', targetId: agentId, summary: said.join(' '), metadata: { closedOrders: closed.length, expiredProposals: expired.length } })
+}
+
+/**
+ * How long saving a new link over an existing one waits for the agent's lease, which a run, an approval or
+ * a settings change holds for seconds at most: a try every half second, about ten seconds in all.
+ */
+const LEASE_TRIES = 20
+const LEASE_PAUSE_MS = 500
+
+async function waitForLease(db: Db, agentId: string): Promise<boolean> {
+  for (let attempt = 1; attempt <= LEASE_TRIES; attempt++) {
+    if (await acquireLease(db, agentId)) return true
+    if (attempt < LEASE_TRIES) await new Promise((resolve) => setTimeout(resolve, LEASE_PAUSE_MS))
+  }
+  return false
 }
 
 /** How long the user has to finish an authorization at Coinbase. */
@@ -105,23 +138,43 @@ export async function beginLink(db: Db, userId: string, now = new Date()): Promi
  * Coinbase once the new tokens are safely stored (a failed save must not cost
  * the user the link they had). `previousRevoked` is null when there was
  * nothing to replace.
+ *
+ * Replacing a link ends the grant a run may be using, and a link to a different
+ * Coinbase account resets the live book. So it waits, about ten seconds at most,
+ * for the agent's lease, and holds it while it saves. 'busy' when the lease was
+ * still taken: nothing was stored, and the earlier link is as it was.
  */
-export async function saveConnection(db: Db, userId: string, tokens: TokenSet, coinbaseUserId: string): Promise<{ previousRevoked: boolean | null }> {
+export async function saveConnection(db: Db, userId: string, tokens: TokenSet, coinbaseUserId: string): Promise<{ previousRevoked: boolean | null } | 'busy'> {
   if (!tokens.refreshToken) throw new OAuthError('no_refresh_token')
-  const [previous] = await db.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
-  if (previous && previous.coinbaseUserId !== coinbaseUserId) await resetLiveBook(db, userId)
-  const values = {
-    userId,
-    coinbaseUserId,
-    scopes: tokens.scopes.join(' '),
-    accessTokenEnc: seal(tokens.accessToken, aad(userId, 'access')),
-    refreshTokenEnc: seal(tokens.refreshToken, aad(userId, 'refresh')),
-    accessExpiresAt: tokens.expiresAt,
-    status: 'active' as const,
-    lastError: null,
+  const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.userId, userId))
+  const stored = async () => (await db.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId)))[0]
+  let previous = await stored()
+  const leased = agent && previous ? agent : null
+  if (leased) {
+    if (!(await waitForLease(db, leased.id))) return 'busy'
+    // Read again under the lease: the link may have been removed while this waited.
+    previous = await stored()
   }
-  await db.insert(coinbaseConnections).values(values).onConflictDoUpdate({ target: coinbaseConnections.userId, set: values })
-  return { previousRevoked: previous ? await revokeStored(userId, previous) : null }
+  try {
+    const values = {
+      userId,
+      coinbaseUserId,
+      scopes: tokens.scopes.join(' '),
+      accessTokenEnc: seal(tokens.accessToken, aad(userId, 'access')),
+      refreshTokenEnc: seal(tokens.refreshToken, aad(userId, 'refresh')),
+      accessExpiresAt: tokens.expiresAt,
+      status: 'active' as const,
+      lastError: null,
+    }
+    // One transaction: a save that fails (the account is linked to someone else) leaves the live book as it was.
+    await db.transaction(async (tx) => {
+      if (leased && previous && previous.coinbaseUserId !== coinbaseUserId) await resetLiveBook(tx, leased.id, userId)
+      await tx.insert(coinbaseConnections).values(values).onConflictDoUpdate({ target: coinbaseConnections.userId, set: values })
+    })
+    return { previousRevoked: previous ? await revokeStored(userId, previous) : null }
+  } finally {
+    if (leased) await releaseLease(db, leased.id)
+  }
 }
 
 /** Stored as `lastError` when a token no longer decrypts, e.g. after TOKEN_ENCRYPTION_KEY changed. Only linking again recovers. */
@@ -168,19 +221,33 @@ export async function markNeedsReauth(db: Db, userId: string, reason: string): P
   await db.update(coinbaseConnections).set({ status: 'needs_reauth', lastError: reason.slice(0, 200) }).where(eq(coinbaseConnections.userId, userId))
 }
 
-export async function disconnect(db: Db, userId: string): Promise<void> {
-  const [row] = await db.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
-  if (!row) return
-  const revoked = await revokeStored(userId, row)
-  await db.delete(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
-  await resetLiveBook(db, userId)
-  await audit(db, {
-    userId,
-    actor: 'user',
-    action: 'coinbase.unlinked',
-    summary: revoked
-      ? 'Coinbase account unlinked and tokens deleted. Coinbase accepted the request to revoke this app\'s access.'
-      : 'Coinbase account unlinked and tokens deleted. Coinbase did not confirm the revoke: remove this app in your Coinbase settings to be sure.',
-    metadata: { revoked },
-  })
+/**
+ * Unlink: revoke the grant at Coinbase, delete the tokens and reset the live book. It holds the agent's
+ * lease throughout, so no run is using the link meanwhile; 'busy' when the lease is taken, and then
+ * nothing was changed.
+ */
+export async function disconnect(db: Db, userId: string): Promise<'unlinked' | 'busy'> {
+  const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.userId, userId))
+  if (agent && !(await acquireLease(db, agent.id))) return 'busy'
+  try {
+    const [row] = await db.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
+    if (!row) return 'unlinked'
+    const revoked = await revokeStored(userId, row)
+    await db.transaction(async (tx) => {
+      await tx.delete(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
+      if (agent) await resetLiveBook(tx, agent.id, userId)
+      await audit(tx, {
+        userId,
+        actor: 'user',
+        action: 'coinbase.unlinked',
+        summary: revoked
+          ? 'Coinbase account unlinked and tokens deleted. Coinbase accepted the request to revoke this app\'s access.'
+          : 'Coinbase account unlinked and tokens deleted. Coinbase did not confirm the revoke: remove this app in your Coinbase settings to be sure.',
+        metadata: { revoked },
+      })
+    })
+    return 'unlinked'
+  } finally {
+    if (agent) await releaseLease(db, agent.id)
+  }
 }

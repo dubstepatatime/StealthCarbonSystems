@@ -112,7 +112,8 @@ export async function linkCoinbase() {
 
 export async function unlinkCoinbase() {
   const { user, db, agent } = await context()
-  await disconnect(db, user.id)
+  // Unlinking resets the live book, so it takes the agent's lease: while a run holds it, nothing changes.
+  if ((await disconnect(db, user.id)) === 'busy') done('busy')
   // Without a link the agent cannot trade live: fall back to paper.
   if (agent.mode !== 'paper') await db.update(agents).set({ mode: 'paper' }).where(and(eq(agents.id, agent.id), eq(agents.userId, user.id)))
   done('unlinked')

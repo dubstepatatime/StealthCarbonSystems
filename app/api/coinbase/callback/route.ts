@@ -52,6 +52,12 @@ export async function GET(request: Request) {
       await revokeGrant(tokens)
       return back('link-taken')
     }
+    if (saved === 'busy') {
+      // A run held the agent for longer than linking waits. Nothing was stored, so the grant just made is revoked.
+      const revoked = await revokeGrant(tokens)
+      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: 'Coinbase link not saved: the agent was busy with a run. Link again in a moment.', metadata: { reason: 'agent_busy', revoked } })
+      return back('busy')
+    }
     // Every scope here passed the check above, so the list is the whole truth about what the token can do.
     const { previousRevoked } = saved
     const replaced = previousRevoked === null ? '' : previousRevoked ? ' The previous link was revoked at Coinbase.' : ' Coinbase did not confirm revoking the previous link.'

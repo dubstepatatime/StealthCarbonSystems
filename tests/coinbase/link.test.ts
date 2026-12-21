@@ -1,7 +1,7 @@
 import { and, eq } from 'drizzle-orm'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Db } from '@/lib/db/client'
-import { auditEvents, coinbaseConnections, oauthStates } from '@/lib/db/schema'
+import { agents, auditEvents, coinbaseConnections, ledgers, oauthStates, positions } from '@/lib/db/schema'
 import { freshDb, seedUser } from '../db/helpers'
 
 const KEY = 'test-only-token-key-0123456789abcdefghij'
@@ -19,6 +19,7 @@ import { GET } from '@/app/api/coinbase/callback/route'
 import { beginLink, disconnect, getAccessToken, getConnectionView, markNeedsReauth, saveConnection } from '@/lib/coinbase/connection'
 import { REQUESTED_SCOPES, type TokenSet } from '@/lib/coinbase/oauth'
 import { seal, sha256 } from '@/lib/security/crypto'
+import { acquireLease, ensureAgent, releaseLease } from '@/lib/trading/engine'
 
 const TOKEN_URL = 'https://login.coinbase.com/oauth2/token'
 const REVOKE_URL = 'https://login.coinbase.com/oauth2/revoke'
@@ -198,6 +199,102 @@ describe('starting a link (cb-09)', () => {
     expect(stateOf(first)).not.toBe(stateOf(second))
     expect(await pendingOf(userId)).toEqual([stateOf(second)])
     expect(await pendingOf(otherId)).toEqual([sha256('other_in_flight')])
+  })
+})
+
+describe('unlinking or relinking while a run holds the agent (lease-01)', () => {
+  const granted = (name: string) => ({ access_token: `access_${name}`, refresh_token: `refresh_${name}`, expires_in: 3600, scope: REQUESTED_SCOPES.join(' ') })
+
+  /** A user whose agent trades live through a link to Coinbase account `account`, with a live book holding BTC. */
+  async function tradingLive(id: string, account: string) {
+    const userId = await seedUser(db, id)
+    await saveConnection(db, userId, tokenSet(id, HOUR), account)
+    const agent = await ensureAgent(db, userId)
+    await db.update(agents).set({ mode: 'auto' }).where(eq(agents.id, agent.id))
+    await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: '940', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: '2026-12-21' })
+    await db.insert(positions).values({ agentId: agent.id, ledger: 'live', productId: 'BTC-USD', qty: '0.001', costUsd: '60' })
+    return { userId, agentId: agent.id }
+  }
+  /** The live book, and the agent row with its mode and lease. */
+  const liveState = async (agentId: string) => ({
+    book: await db.select().from(ledgers).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live'))),
+    positions: await db.select().from(positions).where(and(eq(positions.agentId, agentId), eq(positions.ledger, 'live'))),
+    agent: (await db.select().from(agents).where(eq(agents.id, agentId)))[0]!,
+  })
+  /** Settle `pending` with fake timers, firing each pause it takes as soon as it takes it. */
+  async function fastForward<T>(pending: Promise<T>): Promise<T> {
+    let settled = false
+    const result = pending.finally(() => (settled = true))
+    while (!settled) await vi.advanceTimersToNextTimerAsync()
+    return result
+  }
+
+  it('unlinking answers busy and changes nothing: no revoke, and the link, the live book and the mode stay', async () => {
+    const { userId, agentId } = await tradingLive('u_unlink_busy', 'cb_unlink_busy')
+    expect(await acquireLease(db, agentId)).toBe(true) // a run holds the agent
+    const link = await linkRow(userId)
+    const before = await liveState(agentId)
+
+    expect(await disconnect(db, userId)).toBe('busy')
+
+    expect(coinbase.revoked).toEqual([])
+    expect(await linkRow(userId)).toEqual(link)
+    // The run's lease included: it is still the run's.
+    expect(await liveState(agentId)).toEqual(before)
+    expect(await auditRows(userId, 'coinbase.unlinked')).toHaveLength(0)
+  })
+
+  it('the callback waits about ten seconds, then stores nothing and revokes the grant it was just given', async () => {
+    const { userId, agentId } = await tradingLive('u_relink_busy', 'cb_relink_busy_old')
+    expect(await acquireLease(db, agentId)).toBe(true)
+    const link = await linkRow(userId)
+    const before = await liveState(agentId)
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] })
+    try {
+      const started = Date.now()
+      expect(await fastForward(finishLink(userId, granted('busy')))).toBe('busy')
+      expect(Date.now() - started).toBeGreaterThanOrEqual(9_000)
+      expect(Date.now() - started).toBeLessThanOrEqual(11_000)
+    } finally {
+      vi.useRealTimers()
+    }
+
+    // Only the grant just made was revoked; the earlier link, and the live book it trades, are untouched.
+    expect(coinbase.revoked.map((r) => r.token)).toEqual(['refresh_busy', 'access_busy'])
+    expect(await linkRow(userId)).toEqual(link)
+    expect(await liveState(agentId)).toEqual(before)
+    expect(await auditRows(userId, 'coinbase.linked')).toHaveLength(0)
+    const [entry] = await auditRows(userId, 'coinbase.link.refused')
+    expect(entry.metadata).toEqual({ reason: 'agent_busy', revoked: true })
+  })
+
+  it('the callback saves the link once the run lets go of the agent, and only then resets the live book for the new account', async () => {
+    const { userId, agentId } = await tradingLive('u_relink_wait', 'cb_relink_wait_old')
+    expect(await acquireLease(db, agentId)).toBe(true)
+
+    vi.useFakeTimers({ toFake: ['setTimeout'] })
+    try {
+      let settled = false
+      const pending = finishLink(userId, granted('wait')).finally(() => (settled = true))
+      // The callback found the agent busy and is pausing before it tries again.
+      while (!settled && vi.getTimerCount() === 0) await new Promise((resolve) => setImmediate(resolve))
+      expect(settled).toBe(false)
+      expect(await linkRow(userId)).toMatchObject({ coinbaseUserId: 'cb_relink_wait_old' })
+      expect((await liveState(agentId)).book).toHaveLength(1)
+      await releaseLease(db, agentId) // the run finishes
+      expect(await fastForward(pending)).toBe('linked')
+    } finally {
+      vi.useRealTimers()
+    }
+
+    expect(await linkRow(userId)).toMatchObject({ coinbaseUserId: coinbase.accountId })
+    expect(await getAccessToken(db, userId)).toBe('access_wait')
+    expect(coinbase.revoked.map((r) => r.token)).toEqual(['refresh_u_relink_wait', 'access_u_relink_wait'])
+    const after = await liveState(agentId)
+    expect(after.book).toEqual([])
+    expect(after.positions).toEqual([])
+    expect(after.agent).toMatchObject({ mode: 'paper', leaseUntil: null })
   })
 })
 
