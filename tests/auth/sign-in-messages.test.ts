@@ -1,6 +1,6 @@
 import { TWO_FACTOR_ERROR_CODES as TF } from 'better-auth/client/plugins'
 import { describe, expect, it } from 'vitest'
-import { type AuthError, SIGN_IN_MESSAGES as M, signInFailure } from '@/lib/auth/sign-in-messages'
+import { type AuthError, SIGN_IN_MESSAGES as M, setupRefusal, signInFailure } from '@/lib/auth/sign-in-messages'
 
 /**
  * Refusals as Better Auth 1.7 sends them. The rate limiter answers 429 with no
@@ -70,5 +70,21 @@ describe('sign-in form messages', () => {
         expect(fixed).toContain(signInFailure(step, error).message)
       }
     }
+  })
+})
+
+describe('two-factor setup form messages', () => {
+  it('says to wait, not that the password or code was wrong, when the request was rate limited or locked', () => {
+    expect(setupRefusal(rateLimited)).toBe(M.tooManyAttempts)
+    expect(setupRefusal(locked)).toBe(M.locked)
+  })
+
+  it('does not call a server failure a wrong password or code', () => {
+    expect(setupRefusal(serverDown)).toBe(M.failed)
+  })
+
+  it("leaves a refusal of what the user typed to the form's own sentence", () => {
+    expect(setupRefusal(wrongPassword)).toBeNull()
+    expect(setupRefusal(wrongCode)).toBeNull()
   })
 })

@@ -25,7 +25,7 @@ runs the type check and the test suite.
 ## How a trade happens
 
 1. **Market data** — Coinbase (crypto, PAX Gold; real time) and Yahoo Finance (indices, metals futures; may be delayed). If Yahoo fails, gold and silver fall back to Coinbase Derivatives futures. `lib/markets`
-2. **Desk** — a rules-based trend and momentum score per asset. If `AI_GATEWAY_API_KEY` is set, a model may tilt each score by a bounded amount and writes the narrative. `lib/trading/desk.ts`
+2. **Desk** — a rules-based trend and momentum score per asset. When the Vercel AI Gateway is available (on Vercel through the deployment's own credentials, elsewhere with `AI_GATEWAY_API_KEY`), a model may tilt each score by a bounded amount and writes the narrative. `lib/trading/desk.ts`
 3. **Allocator** — long-only target weights; cash by default. `lib/trading/allocator.ts`
 4. **Risk engine** — approves, shrinks or rejects each order. `lib/trading/risk.ts`
 5. **Broker** — paper (simulated fills on real quotes) or Coinbase (limit immediate-or-cancel). `lib/trading/engine.ts`
@@ -34,10 +34,11 @@ The agent keeps its own book, so it never spends more than the capital it was gi
 
 ## Deploy
 
-Set the variables in `.env.example`, run `pnpm db:migrate` against the database, deploy. `vercel.json` schedules the agent once a day (13:05 UTC), which every Vercel plan allows. Shorter cadences need a paid Vercel plan and a tighter schedule.
+Set the variables in `.env.example`, run `pnpm db:migrate` against the database as the role that owns it, and give the app a role that does not (see [SECURITY.md](SECURITY.md#running-the-database)). Deploy. `vercel.json` schedules the agent once a day (13:05 UTC), which every Vercel plan allows. The Desk plan's four-hour cadence needs a paid Vercel plan and a tighter schedule.
 
 Before taking real customers:
 
 - **Coinbase approval.** Coinbase currently limits OAuth client creation to approved partners. Live trading for other people's accounts cannot start until Coinbase approves the app.
+- **Check the live path on a real account.** With a small balance: place an order through the desk, then confirm that an order left unsettled is found again by Coinbase's order list (which orders it returns by default, and which portfolios an OAuth token sees), and that relinking the same Coinbase account keeps the new link working after the old grant is revoked.
 - **Licensed market data.** The Yahoo endpoint is unofficial and has no terms for commercial use. Replace it with a licensed feed.
 - **Legal review.** Running trades in customers' accounts for a fee raises adviser, commodity and state licensing questions. Take them to a lawyer before launch.

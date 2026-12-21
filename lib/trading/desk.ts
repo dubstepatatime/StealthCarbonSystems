@@ -62,7 +62,7 @@ const pct = (v: number | null) => (v === null ? 'n/a' : `${(v * 100).toFixed(1)}
 type AnalystResult = { output: z.infer<typeof aiSchema>; error: null } | { output: null; error: string }
 
 async function askModel(lines: string[], regime: Regime, regimeForced: boolean): Promise<AnalystResult> {
-  if (!env.aiEnabled()) return { output: null, error: 'AI analyst skipped: no AI Gateway credentials in the environment (neither AI_GATEWAY_API_KEY nor VERCEL_OIDC_TOKEN is set; a deployed function needs AI_GATEWAY_API_KEY)' }
+  if (!env.aiEnabled()) return { output: null, error: 'AI analyst skipped: no AI Gateway credentials (AI_GATEWAY_API_KEY is not set and the app is not running on Vercel)' }
   try {
     const { output } = await generateText({
       model: env.aiModel(),

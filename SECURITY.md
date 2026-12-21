@@ -8,26 +8,43 @@ The site is three pages (`/`, `/sign-in`, `/desk`) and five API routes. Less sur
 
 | Risk | Control | Where |
 | --- | --- | --- |
-| The app moves a user's money out | The Coinbase link requests trade and read scopes only; a link granted any other scope is revoked and refused. | `lib/coinbase/oauth.ts`, `app/api/coinbase/callback/route.ts` |
-| A bad or manipulated model output places a harmful order | The model never produces an order. It can tilt a signal by at most 0.35; a deterministic risk engine sizes, clamps or rejects every order. | `lib/trading/signals.ts`, `lib/trading/risk.ts` |
-| Runaway trading | Per-order, per-position, exposure, daily-turnover and trade-count limits; price collars; cooldowns; daily-loss and drawdown circuit breakers; user pause; operator kill switch (`TRADING_HALTED`). | `lib/trading/risk.ts`, `lib/trading/limits.ts` |
-| Trading the wrong thing | Spot products from a four-item allow-list. The authenticated client can call five fixed Coinbase routes and nothing else. | `lib/coinbase/api.ts` |
-| Double orders | Each order is stored under a unique client order id before it is sent; the database rejects a duplicate. | `lib/trading/engine.ts`, `lib/db/schema.ts` |
-| Stolen database | Coinbase tokens are sealed with AES-256-GCM under a key held outside the database and bound to their owner. Passwords are hashed by Better Auth. | `lib/security/crypto.ts` |
-| Account takeover | Rate-limited sign-in, 12-character minimum passwords, TOTP two-factor (required for live trading), HttpOnly Secure SameSite session cookies, a recent sign-in required to go live or link Coinbase. | `lib/auth/server.ts`, `app/desk/actions.ts` |
+| The app moves a user's money out | The Coinbase link requests trade and read scopes only. A grant with any other scope, or one that does not say which scopes it grants, is revoked and refused. Unlinking or relinking revokes the old grant at Coinbase. | `lib/coinbase/oauth.ts`, `app/api/coinbase/callback/route.ts`, `lib/coinbase/connection.ts` |
+| A bad or manipulated model output places a harmful order | The model never produces an order. It can tilt a signal by at most 0.35; a deterministic risk engine sizes, clamps or rejects every order. If the volatility index or every equity index is missing, the regime is held at risk-off and the model may not change it. | `lib/trading/signals.ts`, `lib/trading/risk.ts`, `lib/trading/desk.ts` |
+| Runaway trading | Per-order, per-position, exposure, daily-turnover and trade-count limits; price collars; cooldowns; no buy when an asset's 24-hour move is unknown; daily-loss and drawdown circuit breakers (a day is measured from the last recorded equity, and a book its owner resumes after a halt starts over); user pause; operator kill switch (`TRADING_HALTED`). | `lib/trading/risk.ts`, `lib/trading/limits.ts`, `lib/trading/engine.ts` |
+| Trading the wrong thing | Spot products from a four-item allow-list. The authenticated client can make six fixed Coinbase requests and nothing else. | `lib/coinbase/api.ts` |
+| Double orders | Each order is stored under a unique client order id before it is sent; the database rejects a duplicate. One run, approval, capital change or link change at a time per agent. A live order whose outcome is unknown stops the run, and nothing more is sent until it is settled: the next live run or approval asks Coinbase for it by exchange id or client order id, and one Coinbase has no record of after ten minutes is marked as never placed. A proposal expires within one cadence, never later than twelve hours after the report it came from, and a newer run's proposals replace it. | `lib/trading/engine.ts`, `lib/trading/lease.ts`, `lib/coinbase/api.ts`, `lib/db/schema.ts` |
+| Stolen database | Coinbase tokens are sealed with AES-256-GCM under a key held outside the database and bound to their owner; a token that no longer opens (for example after a key change) marks the link as needing renewal. Passwords are hashed by Better Auth. | `lib/security/crypto.ts`, `lib/coinbase/connection.ts` |
+| Account takeover | Sign-in limited to five attempts a minute per client address; 12-character minimum passwords; TOTP two-factor (required for live trading); HttpOnly Secure SameSite session cookies; a recent sign-in required to go live or link Coinbase. The client address comes only from the header Vercel's edge sets; off Vercel no header is trusted, so all clients share one allowance. | `lib/auth/server.ts`, `lib/security/request.ts`, `app/desk/actions.ts` |
+| Learning which emails have accounts | The sign-in and create-account forms give the same answer whatever the email. See the known gap below for the sign-up endpoint itself. | `lib/auth/sign-in-messages.ts` |
 | One user reaching another's data | Every query filters on the signed-in user's id; every action re-checks the session itself. | `app/desk/actions.ts`, `lib/auth/session.ts` |
-| OAuth CSRF / code interception | Random single-use state stored hashed and bound to the user, PKCE S256, fixed redirect URI from `APP_URL`. | `app/desk/actions.ts`, `app/api/coinbase/callback/route.ts` |
-| Cross-site scripting | Strict CSP with a per-request nonce, no inline styles or scripts, no third-party origins (fonts are self-hosted), React escaping, fixed message codes instead of echoed input. | `proxy.ts`, `next.config.mjs` |
+| Trading live without informed consent | Live modes need the current risk disclosure acknowledged; when its text changes, the agent stops trading live until the owner acknowledges the new version. A lapsed or downgraded plan stops buying, never selling. | `lib/trading/disclosure.ts`, `lib/trading/risk.ts`, `lib/trading/engine.ts` |
+| OAuth CSRF / code interception | Random single-use state stored hashed and bound to the user, PKCE S256, fixed redirect URI from `APP_URL`. Starting a new link discards the user's earlier unfinished one. | `app/desk/actions.ts`, `app/api/coinbase/callback/route.ts` |
+| Cross-site scripting | Strict CSP with a per-request nonce, no inline styles or scripts (including the 404 and error pages), no third-party origins (fonts are self-hosted), React escaping, fixed message codes instead of echoed input or provider error text. | `proxy.ts`, `next.config.mjs` |
 | Clickjacking, sniffing, downgrade | `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, HSTS, same-origin opener and resource policies. | `next.config.mjs` |
-| Forged billing events | Stripe signature verified over the raw body; events de-duplicated by id; entitlements come only from webhooks. | `lib/billing/stripe.ts` |
+| Forged or replayed billing events | Stripe signature verified over the raw body. An event counts as handled only once its effect is stored, so a replay is a no-op and a delivery that was cut short is redone on Stripe's retry. Entitlements come only from webhooks. | `lib/billing/stripe.ts` |
 | Forged scheduler calls | `/api/cron/tick` requires `CRON_SECRET`, compared in constant time. | `app/api/cron/tick/route.ts` |
-| Server-side request forgery | Outbound market-data hosts are a fixed allow-list; no URL is built from request input. | `lib/markets/http.ts` |
-| Tampering with history | `audit_events` is append-only, enforced by database triggers. | `drizzle/0001_audit_append_only.sql` |
+| Server-side request forgery, oversized answers | Outbound market-data hosts are a fixed allow-list; no URL is built from request input; a response is cut off once it passes 3 MB. | `lib/markets/http.ts` |
+| Tampering with history | `audit_events` rejects UPDATE, DELETE and TRUNCATE through database triggers. That protects the log from the application. It does not protect it from whoever holds the table owner's password, who can disable the triggers, so run the app as a role that does not own the table (below). | `drizzle/0001_audit_append_only.sql` |
 | Compromised dependency | pnpm refuses versions newer than seven days and runs no install scripts. | `pnpm-workspace.yaml` |
+
+## Running the database
+
+Use two roles. Run `pnpm db:migrate` as the role that owns the tables, and give the app a second role that owns nothing. In PostgreSQL, after migrating:
+
+```sql
+CREATE ROLE sc_app LOGIN PASSWORD '...';
+GRANT USAGE ON SCHEMA public TO sc_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO sc_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO sc_app;
+REVOKE UPDATE, DELETE, TRUNCATE ON audit_events FROM sc_app;
+```
+
+Then set the app's `DATABASE_URL` to `sc_app`. Repeat the grants after a migration that adds a table.
 
 ## Known gaps
 
-- Email verification and password reset are not wired up (no mail provider is configured).
-- Live orders that the exchange has accepted but not yet reported as filled are left as `submitted`; there is no background reconciliation yet.
-- The Coinbase live path and Stripe path are covered by unit tests but have not been exercised against the real services.
+- Email verification and password reset are not wired up (no mail provider is configured). Until they are, the sign-up endpoint answers differently for an email that already has an account. It is limited to five requests an hour per client address.
+- Unsettled live orders are settled at the start of the next live run or approval, not in the background. That settling assumes how Coinbase's order list behaves for orders placed through OAuth (which orders it returns by default, and which portfolios a token sees); check both against a real account before going live.
+- The per-agent lock lasts five minutes and is not checked against its holder when released. That is safe on Vercel, which stops a function within that time; self-hosting without such a limit would need a lock token.
+- The Coinbase live path and the Stripe webhook are tested against fakes of those services (`tests/trading/live-broker.test.ts`, `tests/coinbase/link.test.ts`, `tests/billing/webhook.test.ts`), never against the real ones.
 - No independent penetration test has been done.

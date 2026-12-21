@@ -10,10 +10,11 @@ export const dynamic = 'force-dynamic'
  * function a handful of times, not once per request. The response is the same
  * for every caller and sets no cookie.
  *
- * It is sent twice. next.config.mjs puts `Cache-Control: no-store` on /api/*,
- * and Next keeps a header that routing already set over the handler's, so the
- * CDN-specific header is the one that takes effect today; browsers still see
- * no-store, which suits a client that polls.
+ * It is sent twice: as Cache-Control, which next.config.mjs leaves alone on
+ * this one path (every other /api route gets no-store there, and a header set
+ * by routing wins over the handler's), and as CDN-Cache-Control for Vercel's
+ * cache. max-age=0 makes a browser ask again each time, which suits a client
+ * that polls.
  */
 const SHARED_CACHE = 'public, max-age=0, s-maxage=5, stale-while-revalidate=25'
 

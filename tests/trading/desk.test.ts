@@ -68,6 +68,8 @@ beforeEach(() => {
   fake.model = () => Promise.reject(new Error('no model set for this test'))
   delete process.env.AI_GATEWAY_API_KEY
   delete process.env.VERCEL_OIDC_TOKEN
+  // On Vercel the analyst is on without a key, so a run on Vercel would call the gateway in the no-AI cases.
+  delete process.env.VERCEL
 })
 afterEach(() => {
   delete process.env.AI_GATEWAY_API_KEY

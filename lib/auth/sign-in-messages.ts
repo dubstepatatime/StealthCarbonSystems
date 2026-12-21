@@ -47,3 +47,14 @@ export function signInFailure(step: SignInStep, error: AuthError): SignInFailure
   // One message for every credential failure, so the password step does not reveal which emails have accounts.
   return { message: step === 'code' ? M.wrongCode : M.wrongCredentials, restart: false }
 }
+
+/**
+ * The two-factor setup form: the sentence for a refusal that is not about what the user typed (a rate
+ * limit, the lock or a server failure), or null when the form's own "not accepted" sentence is right.
+ */
+export function setupRefusal(error: AuthError): string | null {
+  if (error.code === 'ACCOUNT_TEMPORARILY_LOCKED') return M.locked
+  if (error.status === 429) return M.tooManyAttempts
+  if (error.status >= 500) return M.failed
+  return null
+}

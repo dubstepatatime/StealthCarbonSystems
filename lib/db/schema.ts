@@ -4,7 +4,7 @@
  * Conventions
  * - Money and quantities are numeric(38,18) and travel as decimal strings.
  * - Every row that belongs to a person carries user_id and is only ever read
- *   through a query that filters on it (see lib/db/queries).
+ *   through a query that filters on it.
  * - Secrets (exchange tokens, OAuth verifiers) are stored encrypted; the
  *   columns end in `Enc`. Nothing here is readable without the key that lives
  *   outside the database.
@@ -378,7 +378,10 @@ export const subscriptions = pgTable(
   (t) => [uniqueIndex('subscriptions_customer_uq').on(t.stripeCustomerId), uniqueIndex('subscriptions_subscription_uq').on(t.stripeSubscriptionId), check('subscriptions_plan_ck', sql`${t.plan} in ('free','pilot','desk')`)],
 )
 
-/** Processed webhook events. The primary key is what makes a replayed webhook a no-op. */
+/**
+ * Webhook events seen. processed_at is set only once an event's effects are stored, so a replay of a
+ * processed event is a no-op and a delivery that was cut short is done again on Stripe's retry.
+ */
 export const billingEvents = pgTable('billing_events', {
   id: text('id').primaryKey(),
   type: text('type').notNull(),

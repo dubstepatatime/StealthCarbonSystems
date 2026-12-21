@@ -1,6 +1,7 @@
 -- The audit log is append-only. Application code never updates or deletes it,
--- and these triggers make sure nothing else that shares the application's
--- database role can either.
+-- and these triggers reject UPDATE, DELETE and TRUNCATE from anyone else too.
+-- The table's owner can still disable or drop them, so they protect the log
+-- only when the app connects as a role that does not own it (see SECURITY.md).
 CREATE OR REPLACE FUNCTION audit_events_append_only() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN

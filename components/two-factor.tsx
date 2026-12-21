@@ -2,6 +2,7 @@
 
 import { useState, type FormEvent } from 'react'
 import { authClient } from '@/lib/auth/client'
+import { setupRefusal } from '@/lib/auth/sign-in-messages'
 
 /** Turn on two-factor authentication: confirm the password, add the key to an authenticator app, prove a code. */
 export function TwoFactorSetup() {
@@ -15,7 +16,7 @@ export function TwoFactorSetup() {
     setError(null)
     const { data, error } = await authClient.twoFactor.enable({ password: String(new FormData(e.currentTarget).get('password') ?? '') })
     setBusy(false)
-    if (error || !data || !('totpURI' in data)) return setError('Password was not accepted.')
+    if (error || !data || !('totpURI' in data)) return setError((error && setupRefusal(error)) ?? 'Password was not accepted.')
     const secret = new URL(data.totpURI).searchParams.get('secret') ?? ''
     setSetup({ secret, backupCodes: data.backupCodes })
   }
@@ -26,7 +27,7 @@ export function TwoFactorSetup() {
     setError(null)
     const { error } = await authClient.twoFactor.verifyTotp({ code: String(new FormData(e.currentTarget).get('code') ?? '').replace(/\s/g, '') })
     setBusy(false)
-    if (error) return setError('That code was not accepted.')
+    if (error) return setError(setupRefusal(error) ?? 'That code was not accepted.')
     window.location.assign('/desk?msg=2fa-on')
   }
 
