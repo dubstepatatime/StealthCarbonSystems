@@ -97,7 +97,7 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
   const plan = effectivePlan(sub)
   const prices = new Map([...(snapshot?.segments.crypto ?? []), ...(snapshot?.segments.metals ?? [])].map((q) => [q.symbol, q.price]))
   const book = deskBook({ opened: Boolean(opened), portfolio, capitalUsd: agent.policy.capitalUsd, prices })
-  const notice = planNotice(agent, sub)
+  const notice = planNotice(agent, sub, { link, platformHalted: halted })
   const liveReady = plan.liveTrading && link.canTrade && user.twoFactorEnabled
   const linkState = linkStatus(link)
   // What the report was built without, and whether the AI analyst took part: fixed sentences, never the stored reason.

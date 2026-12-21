@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest'
 import { analystLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
 import { defaultPolicy } from '@/lib/trading/limits'
 import { dec } from '@/lib/trading/money'
-import type { AgentMode, AgentPortfolio } from '@/lib/trading/types'
+import type { AgentMode, AgentPortfolio, AgentStatus } from '@/lib/trading/types'
 
 /** $747 of cash and 0.004 BTC that cost $253. */
 const invested: AgentPortfolio = { cashUsd: dec('747'), positions: { 'BTC-USD': { qty: dec('0.004'), costUsd: dec('253') } } }
@@ -38,25 +38,45 @@ describe('the desk headline', () => {
 })
 
 describe('the notice when the plan no longer covers a live agent', () => {
-  const live = (capitalUsd: number, mode: AgentMode = 'auto') => ({ mode, policy: defaultPolicy('conservative', capitalUsd) })
+  const live = (capitalUsd: number, mode: AgentMode = 'auto', status: AgentStatus = 'active') => ({ mode, status, policy: defaultPolicy('conservative', capitalUsd) })
+  /** A Coinbase link that can trade, with platform trading on: what a sell needs besides an active agent. */
+  const canSell = { link: { linked: true, needsReauth: false, canTrade: true }, platformHalted: false }
+  const lapsed = (sells: string) => `Buying is off: live trading needs an active subscription. ${sells} To buy again, renew your plan. You can also switch to paper, which stops live trading.`
 
   it('says buying is off, the agent can still sell, and to renew, when there is no active subscription', () => {
-    const lapsed = 'Buying is off: live trading needs an active subscription. The agent can still sell what it holds. To buy again, renew your plan. You can also switch to paper, which stops live trading.'
-    expect(planNotice(live(1_000), null)).toBe(lapsed)
-    expect(planNotice(live(1_000), { plan: 'pilot', status: 'past_due' })).toBe(lapsed)
-    expect(planNotice(live(1_000, 'approval'), { plan: 'desk', status: 'canceled' })).toBe(lapsed)
+    const notice = lapsed('The agent can still sell what it holds.')
+    expect(planNotice(live(1_000), null, canSell)).toBe(notice)
+    expect(planNotice(live(1_000), { plan: 'pilot', status: 'past_due' }, canSell)).toBe(notice)
+    expect(planNotice(live(1_000, 'approval'), { plan: 'desk', status: 'canceled' }, canSell)).toBe(notice)
   })
 
   it("names the plan's live limit when the capital is above it", () => {
-    expect(planNotice(live(10_000), { plan: 'pilot', status: 'active' })).toBe(
+    expect(planNotice(live(10_000), { plan: 'pilot', status: 'active' }, canSell)).toBe(
       "Buying is off: the agent's capital is above your plan's limit. The agent can still sell what it holds. To buy again, lower capital to $2,500.00 or less, or upgrade your plan. You can also switch to paper, which stops live trading.",
     )
   })
 
+  it('does not say the agent can sell when the Coinbase link needs renewing or cannot trade, and says to link again', () => {
+    const notice = lapsed('The agent cannot sell until Coinbase is linked again.')
+    expect(planNotice(live(1_000), null, { ...canSell, link: { linked: true, needsReauth: true, canTrade: false } })).toBe(notice)
+    expect(planNotice(live(1_000), null, { ...canSell, link: { linked: true, needsReauth: false, canTrade: false } })).toBe(notice)
+    expect(planNotice(live(1_000), null, { ...canSell, link: { linked: false, needsReauth: false, canTrade: false } })).toBe(notice)
+  })
+
+  it('does not say the agent can sell while it is paused or halted, or while platform trading is stopped', () => {
+    expect(planNotice(live(1_000, 'auto', 'paused'), null, canSell)).toBe(lapsed('The agent cannot sell while it is paused.'))
+    expect(planNotice(live(1_000, 'auto', 'halted'), null, canSell)).toBe(lapsed('The agent cannot sell while it is halted.'))
+    expect(planNotice(live(1_000), null, { ...canSell, platformHalted: true })).toBe(lapsed('The agent cannot sell while trading is stopped platform-wide.'))
+    for (const notice of [
+      planNotice(live(1_000, 'auto', 'paused'), null, canSell),
+      planNotice(live(1_000, 'auto', 'halted'), null, { ...canSell, link: { linked: true, needsReauth: true, canTrade: false } }),
+    ]) expect(notice).not.toContain('can still sell')
+  })
+
   it('says nothing when the plan covers the agent, or in paper mode', () => {
-    expect(planNotice(live(2_500), { plan: 'pilot', status: 'active' })).toBeNull()
-    expect(planNotice(live(25_000, 'approval'), { plan: 'desk', status: 'trialing' })).toBeNull()
-    expect(planNotice(live(10_000, 'paper'), null)).toBeNull()
+    expect(planNotice(live(2_500), { plan: 'pilot', status: 'active' }, canSell)).toBeNull()
+    expect(planNotice(live(25_000, 'approval'), { plan: 'desk', status: 'trialing' }, canSell)).toBeNull()
+    expect(planNotice(live(10_000, 'paper'), null, canSell)).toBeNull()
   })
 })
 

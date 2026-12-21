@@ -12,8 +12,10 @@
  *     whether what is left is still worth sending.
  *
  * Orders that reduce risk (sells) are never blocked by counters meant to stop
- * over-trading, nor by what the subscription covers: a daily cap, a lapsed
- * payment or a downgrade must not trap someone in a position.
+ * over-trading, by what the subscription covers, nor by the two-factor and
+ * risk-acknowledgement prerequisites: a daily cap, a lapsed payment, a
+ * downgrade or a new disclosure must not trap someone in a position. A live
+ * sell still needs the Coinbase link with trade permission.
  */
 import { PLATFORM_LIMITS, TRADABLE_PRODUCTS } from './limits'
 import { bpsOf, ceilTo, dec, floorTo, formatTo, maxBig, minBig, pctOf, toDecimalString, usd, ZERO, type Big } from './money'
@@ -27,7 +29,9 @@ export interface LivePrerequisites {
   brokerConnected: boolean
   /** The connection carries the trade permission. */
   brokerCanTrade: boolean
+  /** Needed to buy; never needed to sell. */
   twoFactorEnabled: boolean
+  /** Needed to buy; never needed to sell. */
   riskAcknowledged: boolean
 }
 
@@ -136,10 +140,11 @@ export function evaluateIntent(intent: TradeIntent, ctx: RiskContext): RiskDecis
     if (ctx.mode === 'paper') missing.push('the agent is in paper mode')
     if (!ctx.live.brokerConnected) missing.push('a linked Coinbase account')
     else if (!ctx.live.brokerCanTrade) missing.push('trade permission on the Coinbase link')
-    if (!ctx.live.twoFactorEnabled) missing.push('two-factor authentication')
-    if (!ctx.live.riskAcknowledged) missing.push('the risk acknowledgement')
+    // Two-factor and the acknowledgement gate new risk only, like the plan below: of these prerequisites a sell needs the link with trade permission.
+    if (isBuy && !ctx.live.twoFactorEnabled) missing.push('two-factor authentication')
+    if (isBuy && !ctx.live.riskAcknowledged) missing.push('the risk acknowledgement')
     if (missing.length) fail('LIVE_PREREQUISITES', `Live trading needs ${missing.join(', ')}.`)
-    else pass('LIVE_PREREQUISITES', 'Coinbase link, two-factor and risk acknowledgement are in place.')
+    else pass('LIVE_PREREQUISITES', isBuy ? 'Coinbase link, two-factor and risk acknowledgement are in place.' : 'The Coinbase link is in place and can trade.')
     // What the plan covers gates new risk only. An agent whose subscription lapsed or was downgraded must still be able to sell what it holds.
     if (isBuy) {
       const blocked = buyingBlockedBy(ctx.live)

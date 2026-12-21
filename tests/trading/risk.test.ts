@@ -273,11 +273,36 @@ describe('evaluateIntent — what the plan covers', () => {
     const exit = sell(1, 'BTC-USD', true)
     expect(failedCodes(evaluateIntent(exit, holding(lapsed, { platformKillSwitch: true })).checks)).toEqual(['KILL_SWITCH'])
     expect(failedCodes(evaluateIntent(exit, holding(lapsed, { status: 'paused' })).checks)).toEqual(['AGENT_STATUS'])
-    for (const missing of ['brokerConnected', 'brokerCanTrade', 'twoFactorEnabled', 'riskAcknowledged'] as const) {
+    for (const missing of ['brokerConnected', 'brokerCanTrade'] as const) {
       expect(failedCodes(evaluateIntent(exit, holding({ ...lapsed, [missing]: false })).checks), missing).toEqual(['LIVE_PREREQUISITES'])
     }
     expect(failedCodes(evaluateIntent(exit, holding(lapsed, { quotes: {} })).checks)).toEqual(['QUOTE_FRESH'])
     expect(failedCodes(evaluateIntent(exit, holding(lapsed, { exchangeAvailable: { usd: dec(0), base: {} } })).checks)).toEqual(['EXCHANGE_BALANCE'])
+  })
+
+  it.each([
+    ['two-factor is off', 'twoFactorEnabled', 'Live trading needs two-factor authentication.'],
+    ['the acknowledgement is of an older disclosure', 'riskAcknowledged', 'Live trading needs the risk acknowledgement.'],
+  ] as const)('lets a live agent sell when %s, with a lapsed plan, and refuses its buys with that message', (_, missing, message) => {
+    const c = holding({ ...LIVE_OK, subscriptionActive: false, capitalWithinPlan: false, [missing]: false })
+    const exit = evaluateIntent(sell(1, 'BTC-USD', true), c)
+    expect(exit.approved).toBe(true)
+    expect(exit.ticket!.baseSize).toBe('0.04000000')
+    expect(failures(exit.checks)).toEqual([])
+    expect(evaluateIntent(sell(500), c).approved).toBe(true)
+
+    const plan = holding({ ...LIVE_OK, [missing]: false })
+    expect(evaluateIntent(sell(1, 'BTC-USD', true), plan).approved).toBe(true)
+    const d = evaluateIntent(buy(500), plan)
+    expect(d.approved).toBe(false)
+    expect(failures(d.checks)).toEqual([{ code: 'LIVE_PREREQUISITES', outcome: 'fail', message }])
+  })
+
+  it('refuses a live sell through a link that needs renewing, even with two-factor and the acknowledgement in place', () => {
+    // The engine reads a link that needs renewing as not connected.
+    const d = evaluateIntent(sell(1, 'BTC-USD', true), holding({ ...LIVE_OK, brokerConnected: false }))
+    expect(d.approved).toBe(false)
+    expect(failures(d.checks)).toEqual([{ code: 'LIVE_PREREQUISITES', outcome: 'fail', message: 'Live trading needs a linked Coinbase account.' }])
   })
 
   it('names both what is missing and what the plan does not cover on a buy', () => {

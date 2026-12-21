@@ -9,7 +9,7 @@ import { formatDateTime, formatUsd } from '@/lib/format'
 import { instrumentById, instrumentBySymbol } from '@/lib/markets/instruments'
 import { dec } from './money'
 import { buyingBlockedBy } from './risk'
-import type { AgentMode, AgentPortfolio, Ledger } from './types'
+import type { AgentMode, AgentPortfolio, AgentStatus, Ledger } from './types'
 
 export interface Holding {
   id: string
@@ -55,14 +55,30 @@ export function deskBook(input: { opened: boolean; portfolio: AgentPortfolio; ca
  * subscription lapsed or ended, or the capital is above the plan's live limit after a downgrade. Null when
  * the plan covers it, and in paper mode. Worked out as the engine works it out (effectivePlan, and the
  * agent's capital against the plan's limit), so the desk says what the next run will do.
+ *
+ * It says the agent can still sell only when a live sell would pass the gates the plan does not touch,
+ * checked in the engine's order: platform trading on, the agent active, and a Coinbase link that is not
+ * waiting to be renewed and carries the trade permission (the engine's brokerConnected and brokerCanTrade).
  */
-export function planNotice(agent: { mode: AgentMode; policy: { capitalUsd: string } }, sub: { plan: PlanId; status: string } | null | undefined): string | null {
+export function planNotice(
+  agent: { mode: AgentMode; status: AgentStatus; policy: { capitalUsd: string } },
+  sub: { plan: PlanId; status: string } | null | undefined,
+  sell: { link: Pick<ConnectionView, 'linked' | 'needsReauth' | 'canTrade'>; platformHalted: boolean },
+): string | null {
   if (agent.mode === 'paper') return null
   const plan = effectivePlan(sub)
   const blocked = buyingBlockedBy({ subscriptionActive: plan.liveTrading, capitalWithinPlan: dec(agent.policy.capitalUsd).lte(plan.maxCapitalUsd) })
   if (!blocked) return null
   const toBuyAgain = plan.liveTrading ? `To buy again, lower capital to ${formatUsd(plan.maxCapitalUsd)} or less, or upgrade your plan.` : 'To buy again, renew your plan.'
-  return `${blocked} The agent can still sell what it holds. ${toBuyAgain} You can also switch to paper, which stops live trading.`
+  return `${blocked} ${sellLine(agent.status, sell)} ${toBuyAgain} You can also switch to paper, which stops live trading.`
+}
+
+function sellLine(status: AgentStatus, { link, platformHalted }: { link: Pick<ConnectionView, 'linked' | 'needsReauth' | 'canTrade'>; platformHalted: boolean }): string {
+  if (platformHalted) return 'The agent cannot sell while trading is stopped platform-wide.'
+  if (status === 'paused') return 'The agent cannot sell while it is paused.'
+  if (status !== 'active') return 'The agent cannot sell while it is halted.'
+  if (!link.linked || link.needsReauth || !link.canTrade) return 'The agent cannot sell until Coinbase is linked again.'
+  return 'The agent can still sell what it holds.'
 }
 
 const MODES: { value: AgentMode; label: string }[] = [
