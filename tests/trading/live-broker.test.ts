@@ -535,6 +535,30 @@ describe('a fill Coinbase reported that cannot be booked', () => {
     expect(created()).toHaveLength(1)
   })
 
+  it('keeps the exchange id and the holdings sentence when Coinbase reports a sale larger than the agent holds', async () => {
+    const { agentId } = await liveAgent('u_sell_over_holdings')
+    await db.insert(positions).values({ agentId, ledger: 'live', productId: 'BTC-USD', qty: '0.01', costUsd: '600' })
+    // Coinbase reports half a bitcoin sold; the book holds a hundredth.
+    exchange.order = (id) => {
+      const { limit_price } = lastCreate!.order_configuration.sor_limit_ioc
+      return { body: { order: { order_id: id, status: 'FILLED', filled_size: '0.5', average_filled_price: limit_price, filled_value: dec('0.5').times(limit_price).toFixed(), total_fees: '0.25' } } }
+    }
+
+    const run = await runAgentTick(db, agentId, desk({ 'BTC-USD': -1 }), 'scheduled')
+    expect(run).toMatchObject({ outcome: 'error', summary: { filled: 0 } })
+    expect(lastCreate).toMatchObject({ product_id: 'BTC-USD', side: 'SELL' })
+    const [unbooked] = await ordersOf(agentId)
+    expect(unbooked).toMatchObject({
+      side: 'SELL',
+      status: 'submitted',
+      exchangeOrderId: 'ex-1',
+      error: 'Filled at Coinbase but could not be booked: it sold more than the agent holds. No new live orders are sent until it is resolved.',
+      completedAt: null,
+    })
+    expect((await held(agentId)).map((p) => p.qty)).toEqual([dec('0.01').toFixed(18)])
+    expect(dec((await liveBook(agentId)).cashUsd).eq(1000)).toBe(true)
+  })
+
   it('keeps the exchange id and a fixed reason when the database fails while booking, and the next run books it', async () => {
     const { agentId } = await liveAgent('u_db_fails_booking')
     const fill = exchange.order

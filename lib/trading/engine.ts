@@ -91,6 +91,8 @@ interface Prepared {
   broker: Broker
   portfolio: AgentPortfolio
   mids: Record<string, Big | undefined>
+  /** Every holding had a quote, so the equity is the book's whole value. Without that, a mark settles nothing. */
+  allPriced: boolean
   /** Minutes between scheduled runs on the owner's plan, as it is now. */
   cadenceMinutes: number
 }
@@ -161,7 +163,7 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
     feeRate,
     exchangeAvailable,
   }
-  return { ctx, broker, portfolio, mids, cadenceMinutes: plan.minCadenceMinutes }
+  return { ctx, broker, portfolio, mids, allPriced: valuation.unpriced.length === 0, cadenceMinutes: plan.minCadenceMinutes }
 }
 
 type Book = typeof ledgers.$inferSelect
@@ -177,12 +179,21 @@ type Book = typeof ledgers.$inferSelect
  * equity found now, so the loss the owner has already reviewed does not stop the agent again.
  *
  * A book that holds more capital than the agent is set to (a cut its cash could not pay when it was saved)
- * then pays what its cash allows: cash and capital_usd both fall by min(cash, owed). That is a capital change,
- * not a loss, so peak and day start are scaled by the same factor as the equity, as a save scales them, and
- * the breakers neither trip on it nor lose sight of a drawdown. The equity and cash returned, and recorded,
- * are those after the payment; the run goes on with them.
+ * owes what it holds above the setting, and no more: owed = min(capital_usd - setting, max(equity - setting, 0)).
+ * When that is less than capital_usd - setting, the book lost money against its funding, and the funding record
+ * is lowered to setting + owed: the loss is written off, and nothing is paid for it. A book worth the setting or
+ * less therefore owes nothing and buys again. The book then pays what its cash allows: cash and capital_usd both
+ * fall by min(cash, owed). That is a capital change, not a loss, so peak and day start are scaled by the same
+ * factor as the equity, as a save scales them, and the breakers neither trip on it nor lose sight of a drawdown.
+ * The equity and cash returned, and recorded, are those after the payment; the run goes on with them.
+ *
+ * Only a book with every holding priced (`allPriced`) is settled. With a holding unpriced the equity is
+ * understated, so the mark writes nothing off, pays nothing, and the whole funding above the setting stays owed.
+ *
+ * The ledger, the snapshot and any rebase audit entry are written in one transaction: a settlement is never
+ * kept without the snapshot that records it, or the next day would open at the equity before it was paid.
  */
-async function markBook(db: Db, agent: Agent, book: Book, equity: Big, cashFound: Big, now: Date): Promise<Marked> {
+async function markBook(db: Db, agent: Agent, book: Book, equity: Big, cashFound: Big, allPriced: boolean, now: Date): Promise<Marked> {
   const today = utcDay(now)
   const mine = and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, book.ledger))
   let dayStartEquityUsd = dec(book.dayStartEquityUsd)
@@ -190,15 +201,6 @@ async function markBook(db: Db, agent: Agent, book: Book, equity: Big, cashFound
   if (book.rebaseBreakers) {
     dayStartEquityUsd = equity
     peakEquityUsd = equity
-    await audit(db, {
-      userId: agent.userId,
-      actor: 'agent',
-      action: 'agent.breakers.rebased',
-      targetType: 'agent',
-      targetId: agent.id,
-      summary: `Circuit breakers rebased after your resume: the ${book.ledger} book's peak and day-start equity now start from $${usd(equity)}.`,
-      metadata: { ledger: book.ledger, equityUsd: usd(equity), previousPeakUsd: usd(dec(book.peakEquityUsd)), previousDayStartUsd: usd(dec(book.dayStartEquityUsd)) },
-    })
   } else if (book.dayStartDate !== today) {
     // This mark's own snapshot is written below, so the latest one is the previous mark (or a capital change since).
     const [last] = await db
@@ -209,21 +211,42 @@ async function markBook(db: Db, agent: Agent, book: Book, equity: Big, cashFound
       .limit(1)
     dayStartEquityUsd = last ? dec(last.equityUsd) : equity
   }
-  const owed = capitalOwed(book.capitalUsd, agent.policy.capitalUsd)
-  const paid = minBig(maxBig(cashFound, ZERO), owed)
+  const setting = dec(agent.policy.capitalUsd)
+  let owed = capitalOwed(book.capitalUsd, agent.policy.capitalUsd)
+  let paid = ZERO
+  const settled: Partial<typeof ledgers.$inferInsert> = {}
+  if (allPriced && owed.gt(0)) {
+    // Sales can return only what the book holds above the setting; the rest of the funding was lost and is written off.
+    owed = minBig(owed, maxBig(equity.minus(setting), ZERO))
+    paid = minBig(maxBig(cashFound, ZERO), owed)
+    settled.capitalUsd = toDecimalString(setting.plus(owed).minus(paid))
+  }
   const cash = cashFound.minus(paid)
   let equityUsd = equity
-  let settled: Partial<typeof ledgers.$inferInsert> = {}
   if (paid.gt(0)) {
-    // The cash is part of the equity, so the equity is above zero whenever something is paid.
+    // What is paid is at most the equity above the setting, so the equity is above zero whenever something is paid.
     equityUsd = equity.minus(paid)
     const scale = (baseline: Big) => baseline.times(equityUsd).div(equity).round(18)
     dayStartEquityUsd = scale(dayStartEquityUsd)
     peakEquityUsd = scale(peakEquityUsd)
-    settled = { cashUsd: toDecimalString(cash), capitalUsd: toDecimalString(dec(book.capitalUsd).minus(paid)) }
+    settled.cashUsd = toDecimalString(cash)
   }
-  await db.update(ledgers).set({ dayStartDate: today, dayStartEquityUsd: toDecimalString(dayStartEquityUsd), peakEquityUsd: toDecimalString(peakEquityUsd), rebaseBreakers: false, ...settled }).where(mine)
-  await db.insert(equitySnapshots).values({ agentId: agent.id, ledger: book.ledger, at: now, equityUsd: toDecimalString(equityUsd), cashUsd: toDecimalString(cash) })
+  await db.transaction(async (tx) => {
+    await tx.update(ledgers).set({ dayStartDate: today, dayStartEquityUsd: toDecimalString(dayStartEquityUsd), peakEquityUsd: toDecimalString(peakEquityUsd), rebaseBreakers: false, ...settled }).where(mine)
+    await tx.insert(equitySnapshots).values({ agentId: agent.id, ledger: book.ledger, at: now, equityUsd: toDecimalString(equityUsd), cashUsd: toDecimalString(cash) })
+    if (book.rebaseBreakers) {
+      // After the settlement, so it reports the equity the baselines were set to, and what this mark paid.
+      await audit(tx, {
+        userId: agent.userId,
+        actor: 'agent',
+        action: 'agent.breakers.rebased',
+        targetType: 'agent',
+        targetId: agent.id,
+        summary: `Circuit breakers rebased after your resume: the ${book.ledger} book's peak and day-start equity now start from $${usd(equityUsd)}.`,
+        metadata: { ledger: book.ledger, equityUsd: usd(equityUsd), paidUsd: usd(paid), previousPeakUsd: usd(dec(book.peakEquityUsd)), previousDayStartUsd: usd(dec(book.dayStartEquityUsd)) },
+      })
+    }
+  })
   return { dayStartEquityUsd, peakEquityUsd, equityUsd, cashUsd: cash, capitalOwedUsd: owed.minus(paid) }
 }
 
@@ -418,7 +441,7 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
     const { ctx, broker, mids, cadenceMinutes } = prepared
 
     // Roll the day, track the peak, settle what the book owes as far as its cash allows, then test the circuit breakers.
-    const marked = await markBook(db, agent, book, ctx.equityUsd, prepared.portfolio.cashUsd, now)
+    const marked = await markBook(db, agent, book, ctx.equityUsd, prepared.portfolio.cashUsd, prepared.allPriced, now)
     afterMark(prepared, marked)
     let portfolio = prepared.portfolio
     const equity = marked.equityUsd
@@ -585,7 +608,7 @@ export async function decideOrder(db: Db, userId: string, orderId: string, appro
     // Circuit breakers apply to approvals too: losses since the proposal may have crossed a limit.
     const [book] = await db.select().from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, order.ledger)))
     // The book is marked exactly as a run marks it, so an approval sees the same day start and the same rebase after a resume.
-    const marked = book ? await markBook(db, agent, book, prepared.ctx.equityUsd, prepared.portfolio.cashUsd, now) : null
+    const marked = book ? await markBook(db, agent, book, prepared.ctx.equityUsd, prepared.portfolio.cashUsd, prepared.allPriced, now) : null
     if (marked) afterMark(prepared, marked)
     const halt = marked ? checkHalts({ equityUsd: marked.equityUsd, dayStartEquityUsd: marked.dayStartEquityUsd, peakEquityUsd: marked.peakEquityUsd, policy: agent.policy }) : null
     if (halt && order.side === 'BUY') {

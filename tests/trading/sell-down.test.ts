@@ -3,7 +3,7 @@
  * refuses a cut, the book buys nothing while it owes, its sells still go out, and each mark settles what the
  * cash allows without tripping a circuit breaker.
  */
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, sql } from 'drizzle-orm'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PLANS } from '@/lib/billing/plans'
 import type { Db } from '@/lib/db/client'
@@ -12,22 +12,25 @@ import { simulateFill, type Broker } from '@/lib/trading/broker'
 import type { DeskReport } from '@/lib/trading/desk'
 import { RISK_DISCLOSURE_VERSION } from '@/lib/trading/disclosure'
 import { defaultPolicy } from '@/lib/trading/limits'
-import { dec } from '@/lib/trading/money'
+import { dec, usd } from '@/lib/trading/money'
 import { CAPITAL_OWED_MESSAGE } from '@/lib/trading/risk'
 import type { AgentMode } from '@/lib/trading/types'
 import { freshDb, seedUser } from '../db/helpers'
 import { BTC, ETH, quote } from './helpers'
 
+/** Products the fake exchange has no quote for, as when Coinbase leaves one out of its answer. */
+let unquoted: string[] = []
 /** BTC at $80,000, so 0.1 BTC is worth $8,000. */
 const book = () => ({ 'BTC-USD': quote(79_990, 80_010, { asOf: new Date() }), 'ETH-USD': quote(1_699, 1_701, { asOf: new Date() }) })
+const quoted = () => Object.fromEntries(Object.entries(book()).filter(([id]) => !unquoted.includes(id)))
 const FEE = dec('0.006')
 const sent: string[] = []
 const coinbase: Broker = {
   ledger: 'live',
   getProducts: async () => ({ 'BTC-USD': BTC, 'ETH-USD': ETH }),
-  getTopOfBook: async () => book(),
+  getTopOfBook: async () => quoted(),
   getFeeRate: async () => FEE,
-  getAvailable: async () => ({ usd: dec(100_000), base: { 'BTC-USD': dec(1) } }),
+  getAvailable: async () => ({ usd: dec(100_000), base: { 'BTC-USD': dec(1), 'ETH-USD': dec(10) } }),
   placeOrder: async ({ clientOrderId, ticket }) => {
     sent.push(clientOrderId)
     const fill = simulateFill(ticket, book()[ticket.productId as 'BTC-USD'], FEE)
@@ -37,7 +40,7 @@ const coinbase: Broker = {
 }
 vi.mock('@/lib/coinbase/api', () => ({ createCoinbaseBroker: async () => coinbase }))
 
-const { ensureAgent, runAgentTick } = await import('@/lib/trading/engine')
+const { decideOrder, ensureAgent, runAgentTick } = await import('@/lib/trading/engine')
 const { saveAgentSettings } = await import('@/lib/trading/controls')
 
 const desk = (convictions: Record<string, number>): { id: string; report: DeskReport } => ({
@@ -60,6 +63,7 @@ beforeAll(async () => {
 })
 beforeEach(() => {
   sent.length = 0
+  unquoted = []
 })
 
 /**
@@ -132,16 +136,18 @@ describe('settling what a book owes', () => {
     const peak = sold.peakEquityUsd
     const dayStart = sold.dayStartEquityUsd
 
-    // The next mark pays the $5,500 the book owes, all of which the cash covers.
+    // The sale's fees left the book worth a little under $8,000, so it owes what it holds above the $2,500
+    // setting, a little under $5,500; the rest is written off. The next mark pays it all from the cash.
+    expect(cash.lt(8000)).toBe(true)
     const next = await runAgentTick(db, agentId, desk({}), 'scheduled')
     expect(next.outcome).not.toBe('halted')
     expect((await agentRow(agentId)).status).toBe('active')
     const settled = await liveBook(agentId)
-    expect(dec(settled.cashUsd).eq(cash.minus(5500))).toBe(true)
+    expect(dec(settled.cashUsd).eq(2500)).toBe(true)
     expect(dec(settled.capitalUsd).eq(2500)).toBe(true)
     const mark = await lastSnapshot(agentId)
-    expect(dec(mark.equityUsd).eq(cash.minus(5500))).toBe(true)
-    expect(dec(mark.cashUsd).eq(cash.minus(5500))).toBe(true)
+    expect(dec(mark.equityUsd).eq(2500)).toBe(true)
+    expect(dec(mark.cashUsd).eq(2500)).toBe(true)
     // The drawdown and the day's loss are where they were.
     expect(ratio(settled.peakEquityUsd, mark.equityUsd)).toBe(ratio(peak, cash.toFixed()))
     expect(ratio(settled.dayStartEquityUsd, mark.equityUsd)).toBe(ratio(dayStart, cash.toFixed()))
@@ -219,5 +225,158 @@ describe('raising capital while a book still owes', () => {
     expect(dec((await lastSnapshot(agentId)).cashUsd).eq(1000)).toBe(true)
     const buys = (await ordersOf(agentId)).filter((o) => o.side === 'BUY')
     expect(buys.some((o) => o.productId === 'ETH-USD' && o.status === 'filled')).toBe(true)
+  })
+})
+
+describe('a book that lost money against its funding', () => {
+  it("owes only what it holds above the setting, sells down, and buys again (the reviewer's example)", async () => {
+    // Funded with $20,000, now $0 of cash and 0.1 BTC (~$8,000), cut to $2,500 on Pilot: $17,500 above the setting, but only ~$5,500 can ever come back.
+    const { agentId } = await owner('u_lost_funding', { plan: 'pilot', mode: 'auto', policyCapital: 2_500, liveCash: '0', bookCapital: '20000' })
+
+    // The first mark writes the loss off: the book owes what it holds above $2,500. With no cash it pays nothing, and it sells.
+    await runAgentTick(db, agentId, exitAndBuy, 'scheduled')
+    const sold = await liveBook(agentId)
+    expect(dec(sold.capitalUsd).eq(8000)).toBe(true)
+    expect((await ordersOf(agentId)).find((o) => o.side === 'SELL')).toMatchObject({ status: 'filled' })
+    expect(dec(sold.cashUsd).gt(2500)).toBe(true)
+
+    // The next mark pays all of what the book holds above the setting, and leaves the setting in it.
+    const next = await runAgentTick(db, agentId, desk({}), 'scheduled')
+    expect(next.outcome).not.toBe('halted')
+    const settled = await liveBook(agentId)
+    expect(dec(settled.capitalUsd).eq(2500)).toBe(true)
+    expect(dec(settled.cashUsd).eq(2500)).toBe(true)
+    expect(dec((await lastSnapshot(agentId)).equityUsd).eq(2500)).toBe(true)
+
+    // Nothing is owed, so it buys again.
+    await runAgentTick(db, agentId, desk({ 'ETH-USD': 1 }), 'scheduled')
+    expect((await agentRow(agentId)).status).toBe('active')
+    expect((await ordersOf(agentId)).filter((o) => o.side === 'BUY' && o.status === 'filled')).toHaveLength(1)
+  })
+
+  it('owes nothing once the book is worth the setting or less, and buys at that mark', async () => {
+    // Funded with $8,000 at a setting of $2,500, but now worth $1,800: $1,000 of cash and 0.01 BTC (~$800).
+    const { agentId } = await owner('u_worth_less', { plan: 'pilot', mode: 'auto', policyCapital: 2_500, liveCash: '1000', bookCapital: '8000' })
+    await db.update(positions).set({ qty: '0.01', costUsd: '800' }).where(and(eq(positions.agentId, agentId), eq(positions.ledger, 'live')))
+    // The breakers were rebased at this value, so the fall itself does not halt the agent here.
+    await db.update(ledgers).set({ peakEquityUsd: '1800', dayStartEquityUsd: '1800' }).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live')))
+
+    await runAgentTick(db, agentId, desk({ 'ETH-USD': 1 }), 'scheduled')
+    expect(dec((await liveBook(agentId)).capitalUsd).eq(2500)).toBe(true)
+    // Nothing was paid out of the cash at the mark.
+    const [mark] = await db.select().from(equitySnapshots).where(and(eq(equitySnapshots.agentId, agentId), eq(equitySnapshots.ledger, 'live')))
+    expect(dec(mark!.cashUsd).eq(1000)).toBe(true)
+    const buys = (await ordersOf(agentId)).filter((o) => o.side === 'BUY')
+    expect(buys.some((o) => o.productId === 'ETH-USD' && o.status === 'filled')).toBe(true)
+    for (const o of buys) expect(owedChecks(o)).toEqual([])
+  })
+})
+
+describe('a mark with a holding that has no price', () => {
+  it('settles nothing, writes nothing off, and keeps buys off', async () => {
+    // $1,000 of cash and 0.1 BTC (~$8,000), funded with $8,000 at a setting of $2,500; Coinbase gives no BTC quote,
+    // so the equity found is the cash alone. The last mark lacked the quote too, so the breakers measure from that.
+    const { agentId } = await owner('u_unpriced', { plan: 'pilot', mode: 'auto', policyCapital: 2_500, liveCash: '1000', bookCapital: '8000' })
+    await db.update(ledgers).set({ peakEquityUsd: '1000', dayStartEquityUsd: '1000' }).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live')))
+    const before = await liveBook(agentId)
+    unquoted = ['BTC-USD']
+
+    await runAgentTick(db, agentId, desk({ 'ETH-USD': 1 }), 'scheduled')
+    const after = await liveBook(agentId)
+    expect(dec(after.cashUsd).eq(1000)).toBe(true)
+    expect(dec(after.capitalUsd).eq(8000)).toBe(true)
+    expect(dec(after.peakEquityUsd).eq(before.peakEquityUsd)).toBe(true)
+    expect(dec(after.dayStartEquityUsd).eq(before.dayStartEquityUsd)).toBe(true)
+    expect(dec((await lastSnapshot(agentId)).cashUsd).eq(1000)).toBe(true)
+    const buys = (await ordersOf(agentId)).filter((o) => o.side === 'BUY')
+    expect(buys.length).toBeGreaterThan(0)
+    for (const o of buys) {
+      expect(o.status).toBe('rejected')
+      expect(owedChecks(o)).toHaveLength(1)
+    }
+    expect(sent).toEqual([])
+  })
+})
+
+describe('a mark whose snapshot cannot be written', () => {
+  it('leaves the ledger as it was: no payment is kept without its snapshot', async () => {
+    const { agentId } = await owner('u_snapshot_fails', { plan: 'pilot', mode: 'auto', policyCapital: 2_500, liveCash: '1000', bookCapital: '8000' })
+    const before = await liveBook(agentId)
+    // The database refuses this agent's next equity snapshot.
+    await db.execute(
+      sql.raw(`CREATE FUNCTION refuse_snapshot() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF NEW.agent_id = '${agentId}' THEN RAISE EXCEPTION 'snapshot refused'; END IF;
+          RETURN NEW;
+        END $$`),
+    )
+    await db.execute(sql.raw('CREATE TRIGGER refuse_snapshot BEFORE INSERT ON equity_snapshots FOR EACH ROW EXECUTE FUNCTION refuse_snapshot()'))
+    const run = await runAgentTick(db, agentId, desk({}), 'scheduled').finally(() => db.execute(sql.raw('DROP TRIGGER refuse_snapshot ON equity_snapshots')))
+    expect(run.outcome).toBe('error')
+    const after = await liveBook(agentId)
+    expect(dec(after.cashUsd).eq(before.cashUsd)).toBe(true)
+    expect(dec(after.capitalUsd).eq(before.capitalUsd)).toBe(true)
+    expect(after.peakEquityUsd).toBe(before.peakEquityUsd)
+
+    // The next mark settles it, with its snapshot.
+    await runAgentTick(db, agentId, desk({}), 'scheduled')
+    expect(dec((await lastSnapshot(agentId)).cashUsd).eq(0)).toBe(true)
+  })
+})
+
+describe('the rebase after a resume', () => {
+  it('reports the equity the baselines were set to after the payment, and what was paid', async () => {
+    // $1,000 of cash and 0.1 BTC (~$9,000), owing $5,500, resumed after a halt.
+    const { agentId, userId } = await owner('u_rebase_paid', { plan: 'pilot', mode: 'auto', policyCapital: 2_500, liveCash: '1000', bookCapital: '8000' })
+    await db.update(ledgers).set({ rebaseBreakers: true }).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live')))
+
+    await runAgentTick(db, agentId, desk({}), 'scheduled')
+    // The mark paid the $1,000 of cash and set both baselines to the $8,000 left (a sale may follow it in the run).
+    const mark = await lastSnapshot(agentId)
+    expect(dec(mark.cashUsd).eq(0)).toBe(true)
+    const rebased = await liveBook(agentId)
+    expect(dec(rebased.peakEquityUsd).eq(rebased.dayStartEquityUsd)).toBe(true)
+    const baseline = usd(dec(rebased.peakEquityUsd))
+    expect(baseline).toBe('8000.00')
+    expect(baseline).toBe(usd(dec(mark.equityUsd)))
+    const entries = await db.select().from(auditEvents).where(and(eq(auditEvents.userId, userId), eq(auditEvents.action, 'agent.breakers.rebased')))
+    expect(entries).toHaveLength(1)
+    expect(entries[0]!.summary).toBe(`Circuit breakers rebased after your resume: the live book's peak and day-start equity now start from $${baseline}.`)
+    expect(entries[0]!.metadata).toMatchObject({ ledger: 'live', equityUsd: baseline, paidUsd: '1000.00' })
+  })
+})
+
+describe('a sale after a mark that settled', () => {
+  /** What a filled sale added to the cash. */
+  const proceeds = (o: { filledQuoteUsd: string | null; feeUsd: string | null }) => dec(o.filledQuoteUsd!).minus(o.feeUsd!)
+
+  it('is booked onto the cash left after settling, in a run', async () => {
+    // $1,000 of cash, all paid at the mark; then the BTC is sold.
+    const { agentId } = await owner('u_run_after_mark', { plan: 'pilot', mode: 'auto', policyCapital: 2_500, liveCash: '1000', bookCapital: '8000' })
+    await runAgentTick(db, agentId, exitAndBuy, 'scheduled')
+    const mark = await lastSnapshot(agentId)
+    expect(dec(mark.cashUsd).eq(0)).toBe(true)
+    const sale = (await ordersOf(agentId)).find((o) => o.side === 'SELL')!
+    expect(sale.status).toBe('filled')
+    expect(dec((await liveBook(agentId)).cashUsd).eq(dec(mark.cashUsd).plus(proceeds(sale)))).toBe(true)
+  })
+
+  it('is booked onto the cash left after settling, in an approval', async () => {
+    // 0.1 BTC and 1 ETH, no cash, owing what it holds above $2,500. Both exits are proposed.
+    const { agentId, userId } = await owner('u_approve_after_mark', { plan: 'pilot', mode: 'approval', policyCapital: 2_500, liveCash: '0', bookCapital: '9700' })
+    await db.insert(positions).values({ agentId, ledger: 'live', productId: 'ETH-USD', qty: '1', costUsd: '1700' })
+    await runAgentTick(db, agentId, desk({ 'BTC-USD': -1, 'ETH-USD': -1 }), 'scheduled')
+    const proposals = (await ordersOf(agentId)).filter((o) => o.status === 'awaiting_approval')
+    const btc = proposals.find((o) => o.productId === 'BTC-USD' && o.side === 'SELL')!
+    const eth = proposals.find((o) => o.productId === 'ETH-USD' && o.side === 'SELL')!
+
+    // The BTC sale brings in cash; the mark of the next approval pays from it, then the ETH sale is booked.
+    expect((await decideOrder(db, userId, btc.id, true)).code).toBe('filled')
+    const before = await liveBook(agentId)
+    expect((await decideOrder(db, userId, eth.id, true)).code).toBe('filled')
+    const mark = await lastSnapshot(agentId)
+    expect(dec(mark.cashUsd).lt(before.cashUsd)).toBe(true)
+    const sale = (await ordersOf(agentId)).find((o) => o.id === eth.id)!
+    expect(dec((await liveBook(agentId)).cashUsd).eq(dec(mark.cashUsd).plus(proceeds(sale)))).toBe(true)
   })
 })
