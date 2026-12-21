@@ -16,7 +16,7 @@ vi.mock('@/lib/db/client', async (importOriginal) => ({ ...(await importOriginal
 vi.mock('@/lib/auth/session', () => ({ currentUser: async () => h.user }))
 
 import { GET } from '@/app/api/coinbase/callback/route'
-import { disconnect, getAccessToken, getConnectionView, markNeedsReauth, saveConnection } from '@/lib/coinbase/connection'
+import { beginLink, disconnect, getAccessToken, getConnectionView, markNeedsReauth, saveConnection } from '@/lib/coinbase/connection'
 import { REQUESTED_SCOPES, type TokenSet } from '@/lib/coinbase/oauth'
 import { seal, sha256 } from '@/lib/security/crypto'
 
@@ -178,6 +178,26 @@ describe('linking (cb-05, cb-06)', () => {
     const [entry] = await auditRows(userId, 'coinbase.linked')
     expect(entry.metadata).toMatchObject({ previousRevoked: true })
     expect(entry.summary).toMatch(/previous link was revoked/)
+  })
+})
+
+describe('starting a link (cb-09)', () => {
+  const pendingOf = async (userId: string) => (await db.select().from(oauthStates).where(eq(oauthStates.userId, userId))).map((r) => r.stateHash)
+  const stateOf = (url: string) => sha256(new URL(url).searchParams.get('state')!)
+
+  it('leaves one pending authorization per user, the newest, and clears every expired one', async () => {
+    const userId = await seedUser(db, 'u_start_twice')
+    const otherId = await seedUser(db, 'u_start_other')
+    const row = (state: string, expiresAt: Date) => ({ stateHash: sha256(state), userId: otherId, codeVerifierEnc: seal('verifier', `oauth:${otherId}`), scopes: REQUESTED_SCOPES.join(' '), expiresAt })
+    // Another user has one authorization still in flight, and one abandoned at Coinbase an hour ago.
+    await db.insert(oauthStates).values([row('other_in_flight', new Date(Date.now() + 60_000)), row('other_abandoned', new Date(Date.now() - HOUR))])
+
+    const first = await beginLink(db, userId)
+    const second = await beginLink(db, userId)
+
+    expect(stateOf(first)).not.toBe(stateOf(second))
+    expect(await pendingOf(userId)).toEqual([stateOf(second)])
+    expect(await pendingOf(otherId)).toEqual([sha256('other_in_flight')])
   })
 })
 

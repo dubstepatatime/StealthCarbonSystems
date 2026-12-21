@@ -10,6 +10,7 @@ import { twoFactor } from 'better-auth/plugins/two-factor'
 import { getDb } from '@/lib/db/client'
 import { account, rateLimit, session, twoFactor as twoFactorTable, user, verification } from '@/lib/db/schema'
 import { env, isProd } from '@/lib/env'
+import { authIpHeaders } from '@/lib/security/request'
 
 export const MIN_PASSWORD_LENGTH = 12
 /** A session younger than this may perform sensitive actions without re-entering the password. */
@@ -36,7 +37,10 @@ async function build() {
         '/two-factor/*': { window: 60, max: 5 },
       },
     },
-    advanced: { useSecureCookies: isProd(), cookiePrefix: 'sc' },
+    // The rate limits above count per client address, so it comes only from a header the hosting edge sets: on
+    // Vercel, x-vercel-forwarded-for. Anywhere else no header is read, and Better Auth counts every client in one
+    // allowance per path (logging once that it does) instead of letting a forged header buy a fresh one.
+    advanced: { useSecureCookies: isProd(), cookiePrefix: 'sc', ipAddress: { ipAddressHeaders: authIpHeaders() } },
     plugins: [twoFactor({ issuer: 'Agentic Trading Desk' }), nextCookies()],
   })
 }

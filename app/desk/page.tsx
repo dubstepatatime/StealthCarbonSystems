@@ -11,6 +11,7 @@ import { CARET, direction, formatDateTime, formatPrice, formatUsd } from '@/lib/
 import { getMarketSnapshot } from '@/lib/markets/service'
 import { getDeskReport } from '@/lib/trading/desk'
 import { analystLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
+import { isRiskAcknowledged } from '@/lib/trading/disclosure'
 import { ensureAgent, loadPortfolio, platformHalted, type DecisionCode } from '@/lib/trading/engine'
 import { capitalLimitUsd, RISK_PROFILES } from '@/lib/trading/limits'
 import { lastRunLine, latestRun, orderReason, ownOrder, waitingProposals, type RunMessageCode } from '@/lib/trading/reporting'
@@ -221,7 +222,7 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
                   {modeOptions(agent.mode, liveReady).map((m) => <option key={m.value} value={m.value} disabled={m.disabled}>{m.label}</option>)}
                 </select>
               </div>
-              {!agent.riskAcknowledgedAt && (
+              {!isRiskAcknowledged(agent) && (
                 <label className="sc-body"><input type="checkbox" name="acknowledge" /> I understand that automated trading can lose money, that limits reduce risk but do not remove it, and that I am responsible for the orders placed in my account.</label>
               )}
               <div><button className="cds--btn cds--btn--primary cds--btn--sm">Save settings</button></div>

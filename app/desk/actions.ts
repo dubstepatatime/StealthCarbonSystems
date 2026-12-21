@@ -13,12 +13,10 @@ import { getAuth } from '@/lib/auth/server'
 import { requireUser } from '@/lib/auth/session'
 import { effectivePlan } from '@/lib/billing/plans'
 import { createCheckout, createPortal } from '@/lib/billing/stripe'
-import { disconnect, getConnectionView } from '@/lib/coinbase/connection'
-import { REQUESTED_SCOPES, startAuthorization } from '@/lib/coinbase/oauth'
+import { beginLink, disconnect, getConnectionView } from '@/lib/coinbase/connection'
 import { getDb } from '@/lib/db/client'
-import { agents, oauthStates, subscriptions } from '@/lib/db/schema'
+import { agents, subscriptions } from '@/lib/db/schema'
 import { env } from '@/lib/env'
-import { seal, sha256 } from '@/lib/security/crypto'
 import { rateLimit } from '@/lib/security/rate-limit'
 import { ipHash } from '@/lib/security/request'
 import { saveAgentSettings, setAgentStatus } from '@/lib/trading/controls'
@@ -26,8 +24,6 @@ import { getDeskReport } from '@/lib/trading/desk'
 import { acquireLease, decideOrder, ensureAgent, releaseLease, runAgentTick } from '@/lib/trading/engine'
 import { RISK_PROFILES } from '@/lib/trading/limits'
 import { decisionMessage, runMessageCode } from '@/lib/trading/reporting'
-
-const RISK_DISCLOSURE_VERSION = '2026-11'
 
 /**
  * Back to the desk with a fixed message code. `orderId` is the validated id of an order the user just
@@ -66,21 +62,20 @@ export async function saveSettings(formData: FormData) {
   const [sub] = await db.select().from(subscriptions).where(eq(subscriptions.userId, user.id))
   const plan = effectivePlan(sub)
 
-  const acknowledgedAt = agent.riskAcknowledgedAt ?? (input.acknowledge ? new Date() : null)
   if (input.mode !== 'paper') {
     // Going live changes what the agent can do with real money: require a recent sign-in and every prerequisite.
+    // The risk acknowledgement is the last one, checked as the settings are saved, against the version on record.
     if (!user.fresh) done('reauth')
     const link = await getConnectionView(db, user.id)
     if (!plan.liveTrading) done('need-plan')
     if (!link.canTrade) done('need-link')
     if (!user.twoFactorEnabled) done('need-2fa')
-    if (!acknowledgedAt) done('need-ack')
   }
 
   // The policy is checked against the capital limit for the plan and the mode saved, then the books, the
   // policy and the audit event change together, under the agent's execution lock.
   const profile = input.profile as (typeof RISK_PROFILES)[number]
-  done(await saveAgentSettings(db, user.id, agent.id, { plan, riskProfile: profile, capitalUsd: input.capital, mode: input.mode, riskAcknowledgedAt: acknowledgedAt, riskDisclosureVersion: acknowledgedAt ? RISK_DISCLOSURE_VERSION : null, ipHash: ip }))
+  done(await saveAgentSettings(db, user.id, agent.id, { plan, riskProfile: profile, capitalUsd: input.capital, mode: input.mode, acknowledge: input.acknowledge === 'on', ipHash: ip }))
 }
 
 export async function runNow() {
@@ -112,9 +107,7 @@ export async function linkCoinbase() {
   const { user, db } = await context()
   if (!env.coinbase()) done('coinbase-off')
   if (!user.fresh) done('reauth')
-  const { url, state, codeVerifier } = startAuthorization()
-  await db.insert(oauthStates).values({ stateHash: sha256(state), userId: user.id, codeVerifierEnc: seal(codeVerifier, `oauth:${user.id}`), scopes: REQUESTED_SCOPES.join(' '), expiresAt: new Date(Date.now() + 10 * 60_000) })
-  redirect(url)
+  redirect(await beginLink(db, user.id))
 }
 
 export async function unlinkCoinbase() {

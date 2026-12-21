@@ -20,6 +20,7 @@ import { audit } from '@/lib/security/audit'
 import { planRebalance, targetWeights, valuePortfolio } from './allocator'
 import { OrderOutcomeUnknownError, type Broker, type PlaceOrderResult } from './broker'
 import type { DeskReport } from './desk'
+import { isRiskAcknowledged } from './disclosure'
 import { defaultPolicy, proposalExpiresAt } from './limits'
 import { dec, maxBig, toDecimalString, usd, ZERO, type Big } from './money'
 import { createPaperBroker } from './paper-broker'
@@ -145,7 +146,7 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
     ledger,
     platformKillSwitch: await platformHalted(db),
     // A downgrade shrinks what the plan allows; the agent's stored capital must still fit it. Both gate buys only.
-    live: { subscriptionActive: plan.liveTrading, capitalWithinPlan: dec(agent.policy.capitalUsd).lte(plan.maxCapitalUsd), brokerConnected: link.linked && !link.needsReauth, brokerCanTrade: link.canTrade, twoFactorEnabled: Boolean(owner?.twoFactorEnabled), riskAcknowledged: Boolean(agent.riskAcknowledgedAt) },
+    live: { subscriptionActive: plan.liveTrading, capitalWithinPlan: dec(agent.policy.capitalUsd).lte(plan.maxCapitalUsd), brokerConnected: link.linked && !link.needsReauth, brokerCanTrade: link.canTrade, twoFactorEnabled: Boolean(owner?.twoFactorEnabled), riskAcknowledged: isRiskAcknowledged(agent) },
     policy: agent.policy,
     portfolio,
     equityUsd: valuation.equityUsd,

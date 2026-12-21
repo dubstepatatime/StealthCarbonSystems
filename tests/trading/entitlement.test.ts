@@ -7,6 +7,7 @@ import type { Db } from '@/lib/db/client'
 import { agents, auditEvents, coinbaseConnections, ledgers, orders, positions, subscriptions, user } from '@/lib/db/schema'
 import { simulateFill, type Broker } from '@/lib/trading/broker'
 import type { DeskReport } from '@/lib/trading/desk'
+import { RISK_DISCLOSURE_VERSION } from '@/lib/trading/disclosure'
 import { defaultPolicy } from '@/lib/trading/limits'
 import { dec } from '@/lib/trading/money'
 import { freshDb, seedUser } from '../db/helpers'
@@ -60,7 +61,7 @@ async function liveAgent(id: string, sub: { plan: 'pilot' | 'desk'; status: stri
   if (sub) await db.insert(subscriptions).values({ userId, ...sub })
   await db.insert(coinbaseConnections).values({ userId, coinbaseUserId: `cb_${id}`, scopes: 'wallet:buys:create wallet:sells:create', accessTokenEnc: 'sealed', accessExpiresAt: new Date(Date.now() + 3_600_000) })
   const agent = await ensureAgent(db, userId)
-  await db.update(agents).set({ status: 'active', mode: 'auto', riskAcknowledgedAt: new Date(), policy: defaultPolicy('conservative', capitalUsd) }).where(eq(agents.id, agent.id))
+  await db.update(agents).set({ status: 'active', mode: 'auto', riskAcknowledgedAt: new Date(), riskDisclosureVersion: RISK_DISCLOSURE_VERSION, policy: defaultPolicy('conservative', capitalUsd) }).where(eq(agents.id, agent.id))
   const today = new Date().toISOString().slice(0, 10)
   await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: String(capitalUsd - 60), peakEquityUsd: String(capitalUsd), dayStartEquityUsd: String(capitalUsd), dayStartDate: today })
   await db.insert(positions).values({ agentId: agent.id, ledger: 'live', productId: 'BTC-USD', qty: '0.001', costUsd: '60' })

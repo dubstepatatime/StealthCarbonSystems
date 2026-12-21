@@ -57,7 +57,8 @@ const agentRow = async (agentId: string) => (await db.select().from(agents).wher
 const bookRow = async (agentId: string, ledger: Ledger = 'paper') => (await db.select().from(ledgers).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, ledger))))[0]!
 const actions = async (userId: string) => (await db.select().from(auditEvents).where(eq(auditEvents.userId, userId))).map((e) => e.action)
 const drawdown = (b: { peakEquityUsd: string }, equity: string) => dec(b.peakEquityUsd).minus(equity).div(b.peakEquityUsd).round(12).toFixed()
-const settings = (capital: string, mode: AgentMode = 'paper', plan = PLANS.desk) => ({ plan, riskProfile: 'conservative' as const, capitalUsd: capital, mode, riskAcknowledgedAt: null, riskDisclosureVersion: null })
+/** A save as the desk form sends it. Going live, the owner ticks the risk acknowledgement, which a live mode needs. */
+const settings = (capital: string, mode: AgentMode = 'paper', plan = PLANS.desk) => ({ plan, riskProfile: 'conservative' as const, capitalUsd: capital, mode, acknowledge: mode !== 'paper' })
 
 describe('daily loss limit across a day roll', () => {
   it('halts on the first run of the day when the book has lost more than the limit since the last run', async () => {

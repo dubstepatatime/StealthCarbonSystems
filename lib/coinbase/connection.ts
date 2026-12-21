@@ -6,12 +6,12 @@
  * the new tokens are saved before anyone uses them.
  */
 import 'server-only'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, eq, lt, or, sql } from 'drizzle-orm'
 import type { Db } from '@/lib/db/client'
-import { agents, coinbaseConnections, ledgers, positions } from '@/lib/db/schema'
-import { open, seal } from '@/lib/security/crypto'
+import { agents, coinbaseConnections, ledgers, oauthStates, positions } from '@/lib/db/schema'
+import { open, seal, sha256 } from '@/lib/security/crypto'
 import { audit } from '@/lib/security/audit'
-import { canTrade, OAuthError, refreshTokens, revokeGrant, type TokenSet } from './oauth'
+import { canTrade, OAuthError, refreshTokens, REQUESTED_SCOPES, revokeGrant, startAuthorization, type TokenSet } from './oauth'
 
 const aad = (userId: string, kind: 'access' | 'refresh') => `coinbase:${kind}:${userId}`
 
@@ -80,6 +80,24 @@ export async function resetLiveBook(db: Db, userId: string): Promise<void> {
     await tx.delete(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, 'live')))
     await tx.update(agents).set({ mode: 'paper' }).where(eq(agents.id, agent.id))
   })
+}
+
+/** How long the user has to finish an authorization at Coinbase. */
+const AUTHORIZATION_TTL_MS = 10 * 60_000
+
+/**
+ * Start linking: record a new authorization for `userId` and return the Coinbase URL to send them to.
+ * Only the newest authorization of a user can complete, so their other pending ones are deleted, and so is
+ * every expired one, whoever started it. Authorizations that were abandoned or refused at Coinbase, which
+ * never come back to the callback, therefore do not pile up.
+ */
+export async function beginLink(db: Db, userId: string, now = new Date()): Promise<string> {
+  const { url, state, codeVerifier } = startAuthorization()
+  await db.transaction(async (tx) => {
+    await tx.delete(oauthStates).where(or(eq(oauthStates.userId, userId), lt(oauthStates.expiresAt, now)))
+    await tx.insert(oauthStates).values({ stateHash: sha256(state), userId, codeVerifierEnc: seal(codeVerifier, `oauth:${userId}`), scopes: REQUESTED_SCOPES.join(' '), expiresAt: new Date(now.getTime() + AUTHORIZATION_TTL_MS) })
+  })
+  return url
 }
 
 /**

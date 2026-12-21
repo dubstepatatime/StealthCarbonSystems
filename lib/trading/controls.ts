@@ -11,6 +11,7 @@ import type { Plan } from '@/lib/billing/plans'
 import type { Db } from '@/lib/db/client'
 import { agents, equitySnapshots, ledgers } from '@/lib/db/schema'
 import { audit } from '@/lib/security/audit'
+import { isRiskAcknowledged, RISK_DISCLOSURE_VERSION } from './disclosure'
 import { acquireLease, releaseLease } from './engine'
 import { defaultPolicy, parseRiskPolicy, PolicyError } from './limits'
 import { dec, maxBig, toDecimalString, ZERO, type Big } from './money'
@@ -47,13 +48,16 @@ export interface SettingsChange {
   /** The capital the owner asked for, a plain decimal. The policy is the profile's defaults at this capital. */
   capitalUsd: string
   mode: AgentMode
-  riskAcknowledgedAt: Date | null
-  riskDisclosureVersion: string | null
+  /** The owner ticked the risk acknowledgement on this save. */
+  acknowledge: boolean
   ipHash?: string | null
 }
 
-/** `capital`: outside the limit for the plan and the mode saved. `invalid`: any other policy error. */
-export type SettingsOutcome = 'saved' | 'busy' | 'capital-in-use' | 'capital' | 'invalid'
+/**
+ * `capital`: outside the limit for the plan and the mode saved. `invalid`: any other policy error.
+ * `need-ack`: a live mode, without an acknowledgement of the current disclosure on record or given now.
+ */
+export type SettingsOutcome = 'saved' | 'busy' | 'capital-in-use' | 'capital' | 'invalid' | 'need-ack'
 
 /**
  * Save the agent's settings. A change of capital is added to or taken from the cash of every book.
@@ -70,6 +74,10 @@ export type SettingsOutcome = 'saved' | 'busy' | 'capital-in-use' | 'capital' | 
  * same factor as its equity, which keeps the drawdown and the day's loss exactly where they were, and
  * the new equity is recorded so the next day does not open at a figure from before the change.
  * There are no prices here: the equity is the last one recorded for the book, or its cash if it has never run.
+ *
+ * The risk acknowledgement is recorded only when one is taken: the owner ticked it and none of the current
+ * disclosure is on record. A save never touches one already recorded, so an acknowledgement of an older
+ * version keeps that version and date, and does not count for a live mode.
  */
 export async function saveAgentSettings(db: Db, userId: string, agentId: string, change: SettingsChange, now = new Date()): Promise<SettingsOutcome> {
   let policy: RiskPolicy
@@ -86,6 +94,9 @@ export async function saveAgentSettings(db: Db, userId: string, agentId: string,
       const mine = and(eq(agents.id, agentId), eq(agents.userId, userId))
       const [current] = await tx.select().from(agents).where(mine)
       if (!current) return 'busy'
+      const acknowledged = isRiskAcknowledged(current)
+      const taken = !acknowledged && change.acknowledge
+      if (change.mode !== 'paper' && !acknowledged && !taken) return 'need-ack'
       const delta = dec(policy.capitalUsd).minus(current.policy.capitalUsd)
       if (!delta.eq(0)) {
         const books = await tx.select().from(ledgers).where(eq(ledgers.agentId, agentId))
@@ -114,7 +125,7 @@ export async function saveAgentSettings(db: Db, userId: string, agentId: string,
       }
       await tx
         .update(agents)
-        .set({ policy, riskProfile: change.riskProfile, mode: change.mode, riskAcknowledgedAt: change.riskAcknowledgedAt, riskDisclosureVersion: change.riskDisclosureVersion })
+        .set({ policy, riskProfile: change.riskProfile, mode: change.mode, ...(taken ? { riskAcknowledgedAt: now, riskDisclosureVersion: RISK_DISCLOSURE_VERSION } : {}) })
         .where(mine)
       await audit(tx, { userId, actor: 'user', action: 'agent.settings.changed', summary: `Settings saved: ${change.mode} mode, ${change.riskProfile} profile, $${policy.capitalUsd} capital.`, metadata: { mode: change.mode, profile: change.riskProfile, capitalUsd: policy.capitalUsd }, ipHash: change.ipHash })
       return 'saved' as const

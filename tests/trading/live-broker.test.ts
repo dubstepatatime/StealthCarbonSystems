@@ -8,6 +8,7 @@ import type { Db } from '@/lib/db/client'
 import { agents, auditEvents, coinbaseConnections, ledgers, orders, positions, subscriptions, user } from '@/lib/db/schema'
 import { OrderOutcomeUnknownError } from '@/lib/trading/broker'
 import type { DeskReport } from '@/lib/trading/desk'
+import { RISK_DISCLOSURE_VERSION } from '@/lib/trading/disclosure'
 import { dec } from '@/lib/trading/money'
 import type { OrderTicket } from '@/lib/trading/types'
 import { freshDb, seedUser } from '../db/helpers'
@@ -118,7 +119,7 @@ async function liveAgent(id: string) {
   await db.insert(subscriptions).values({ userId, plan: 'pilot', status: 'active' })
   await db.insert(coinbaseConnections).values({ userId, coinbaseUserId: `cb_${id}`, scopes: 'wallet:buys:create wallet:sells:create', accessTokenEnc: 'sealed', accessExpiresAt: new Date(Date.now() + 3_600_000) })
   const agent = await ensureAgent(db, userId)
-  await db.update(agents).set({ status: 'active', mode: 'auto', riskAcknowledgedAt: new Date() }).where(eq(agents.id, agent.id))
+  await db.update(agents).set({ status: 'active', mode: 'auto', riskAcknowledgedAt: new Date(), riskDisclosureVersion: RISK_DISCLOSURE_VERSION }).where(eq(agents.id, agent.id))
   await db.insert(ledgers).values({ agentId: agent.id, ledger: 'live', cashUsd: '1000', peakEquityUsd: '1000', dayStartEquityUsd: '1000', dayStartDate: today() })
   return { userId, agentId: agent.id }
 }
