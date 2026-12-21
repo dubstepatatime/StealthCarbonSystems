@@ -99,9 +99,10 @@ export const describeGrant = (granted: string[]) =>
 
 /**
  * Ask Coinbase to revoke one token. True when Coinbase accepted the request,
- * false when it failed or could not be sent. Coinbase answers 200 whether or
- * not the token was live, so true means "asked and acknowledged", and callers
- * delete their local tokens either way.
+ * false when it was refused or could not be sent. Coinbase's OAuth reference
+ * says it returns 200 for both successful and unsuccessful revoke requests, so
+ * true means "asked and acknowledged", never "revoked": callers word it as a
+ * request, and delete their local tokens either way.
  *
  * A refresh token is sent in the form body with the client credentials only
  * (RFC 7009); it is not a bearer credential, so it never goes in a header.
@@ -125,10 +126,11 @@ export async function revoke(token: string, kind: 'access_token' | 'refresh_toke
 }
 
 /**
- * Revoke a whole grant. The refresh token goes first: it is the long-lived
+ * Ask Coinbase to revoke a whole grant. The refresh token goes first: it is the long-lived
  * credential, and the access token beside it has usually expired already.
  * `accessToken` is null when the caller knows it is expired or cannot read it.
- * True only when something was sent and every request was accepted.
+ * True only when something was sent and every request was accepted (see revoke()
+ * for what accepted means).
  */
 export async function revokeGrant(tokens: { accessToken: string | null; refreshToken: string | null }): Promise<boolean> {
   const results: boolean[] = []

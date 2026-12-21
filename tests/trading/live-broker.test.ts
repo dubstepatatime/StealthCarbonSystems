@@ -503,3 +503,102 @@ describe('a fill whose live book was removed while the order was out (lease-01)'
     expect(await audited(order!.id, 'agent.order.filled')).toEqual([])
   })
 })
+
+describe('a fill Coinbase reported that cannot be booked', () => {
+  /** What the order row says when Coinbase filled a buy that costs more than the live book's cash. */
+  const OVER_CASH = 'Filled at Coinbase but could not be booked: it cost more than the agent has in cash. No new live orders are sent until it is resolved.'
+
+  it('keeps the exchange id and a fixed reason when the fees exceed the cash, and is never closed as never placed', async () => {
+    const { agentId } = await liveAgent('u_fee_over_cash')
+    // The fee charged is far more than the rate read before sending, and more than the whole book.
+    exchange.order = (id) => {
+      const { base_size, limit_price } = lastCreate!.order_configuration.sor_limit_ioc
+      return { body: { order: { order_id: id, status: 'FILLED', filled_size: base_size, average_filled_price: limit_price, filled_value: dec(base_size).times(limit_price).toFixed(), total_fees: '5000' } } }
+    }
+
+    const run = await runAgentTick(db, agentId, desk({ 'BTC-USD': 1 }), 'scheduled')
+    expect(run).toMatchObject({ outcome: 'error', summary: { filled: 0 } })
+    expect(created()).toHaveLength(1)
+    const [unbooked] = await ordersOf(agentId)
+    expect(unbooked).toMatchObject({ status: 'submitted', exchangeOrderId: 'ex-1', error: OVER_CASH, completedAt: null })
+    expect(await held(agentId)).toEqual([])
+    expect(dec((await liveBook(agentId)).cashUsd).eq(1000)).toBe(true)
+
+    // Eleven minutes on, the exchange's order list has nothing under its client order id. The order is read by its id instead, and keeps blocking.
+    const later = await runAgentTick(db, agentId, desk({ 'BTC-USD': 1 }), 'scheduled', new Date(Date.now() + 11 * 60_000))
+    expect(later).toMatchObject({ outcome: 'skipped', summary: { note: expect.stringMatching(/still unsettled/) } })
+    expect(listings()).toHaveLength(0)
+    expect(requests.filter((r) => r.path === '/api/v3/brokerage/orders/historical/ex-1')).toHaveLength(2)
+    expect(await ordersOf(agentId)).toMatchObject([{ id: unbooked!.id, status: 'submitted', exchangeOrderId: 'ex-1', error: OVER_CASH, completedAt: null }])
+    expect(await audited(unbooked!.id, 'agent.order.never_placed')).toEqual([])
+    expect(created()).toHaveLength(1)
+  })
+
+  it('keeps the exchange id and a fixed reason when the database fails while booking, and the next run books it', async () => {
+    const { agentId } = await liveAgent('u_db_fails_booking')
+    const fill = exchange.order
+    let failed = false
+    // The status read after sending is the last step before booking: the booking's transaction is the next one, and it fails.
+    exchange.order = (id) => {
+      if (!failed) {
+        failed = true
+        vi.spyOn(db, 'transaction').mockImplementationOnce((() => Promise.reject(new Error('Connection terminated unexpectedly'))) as never)
+      }
+      return fill(id)
+    }
+
+    const run = await runAgentTick(db, agentId, desk({ 'BTC-USD': 1 }), 'scheduled')
+    vi.restoreAllMocks()
+    expect(run).toMatchObject({ outcome: 'error', summary: { filled: 0 } })
+    const [unbooked] = await ordersOf(agentId)
+    expect(unbooked).toMatchObject({ status: 'submitted', exchangeOrderId: 'ex-1', error: 'Not booked yet: Coinbase reported this order, but it could not be recorded. The next run will try again.', completedAt: null })
+    expect(await held(agentId)).toEqual([])
+
+    const next = await runAgentTick(db, agentId, desk({}), 'scheduled')
+    expect(next.outcome).toBe('no_trades')
+    expect(listings()).toHaveLength(0)
+    expect(await ordersOf(agentId)).toMatchObject([{ id: unbooked!.id, status: 'filled', exchangeOrderId: 'ex-1' }])
+    expect((await held(agentId)).map((p) => p.productId)).toEqual(['BTC-USD'])
+    expect(await audited(unbooked!.id, 'agent.order.filled')).toHaveLength(1)
+    expect(created()).toHaveLength(1)
+  })
+})
+
+describe('a fill booked a second time against an order already settled', () => {
+  it('changes nothing: one position, one audit entry, and the same live book', async () => {
+    const { userId, agentId } = await liveAgent('u_booked_twice')
+    const old = await unsettled(agentId, userId, { clientOrderId: 'sc-old-twice', exchangeOrderId: 'ex-old-twice', minutesAgo: 30 })
+    // Two runs both find the order unsettled and ask about it. The first books it; only then does the second hear back, with the same fill.
+    let asked = 0
+    let bothAsked!: () => void
+    const both = new Promise<void>((resolve) => (bothAsked = resolve))
+    let firstDone!: () => void
+    const done = new Promise<void>((resolve) => (firstDone = resolve))
+    exchange.order = async (id) => {
+      const nth = ++asked
+      if (nth === 2) bothAsked()
+      await both
+      if (nth === 2) await done
+      return { body: { order: reported('sc-old-twice', { order_id: id }) } }
+    }
+
+    let afterFirst: typeof ledgers.$inferSelect | undefined
+    const first = runAgentTick(db, agentId, desk({}), 'scheduled').then(async (r) => {
+      afterFirst = await liveBook(agentId)
+      firstDone()
+      return r
+    })
+    const second = runAgentTick(db, agentId, desk({}), 'scheduled')
+    expect((await Promise.all([first, second])).map((r) => r.outcome)).toEqual(['no_trades', 'no_trades'])
+    expect(asked).toBe(2)
+
+    expect(await ordersOf(agentId)).toMatchObject([{ id: old.id, status: 'filled', exchangeOrderId: 'ex-old-twice' }])
+    const positionsHeld = await held(agentId)
+    expect(positionsHeld.map((p) => [p.productId, dec(p.qty).toFixed(), dec(p.costUsd).toFixed()])).toEqual([['BTC-USD', '0.001', '60.36']])
+    expect(await audited(old.id, 'agent.order.filled')).toHaveLength(1)
+    const afterSecond = await liveBook(agentId)
+    expect(dec(afterFirst!.cashUsd).toFixed()).toBe('939.64')
+    expect([dec(afterSecond.cashUsd).toFixed(), dec(afterSecond.realizedPnlUsd).toFixed()]).toEqual([dec(afterFirst!.cashUsd).toFixed(), dec(afterFirst!.realizedPnlUsd).toFixed()])
+    expect(created()).toHaveLength(0)
+  })
+})

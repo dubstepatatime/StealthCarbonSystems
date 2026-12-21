@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { defineConfig } from 'vitest/config'
+import { configDefaults, defineConfig } from 'vitest/config'
 
 export default defineConfig({
   resolve: {
@@ -12,6 +12,8 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
+    // tests/postgres needs a real server: `pnpm test:pg` (vitest.pg.config.mts).
+    exclude: [...configDefaults.exclude, 'tests/postgres/**'],
     testTimeout: 20_000,
     restoreMocks: true,
   },
