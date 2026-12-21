@@ -17,9 +17,12 @@ export type AgentRun = typeof agentRuns.$inferSelect
 
 /**
  * Why an order did not trade: the reason stored on it, or else the first risk check it failed.
- * Null for an order that traded or is still open, and for one that carries no reason.
+ * For a live order still unsettled, the fixed reason the engine stored on it (outcome unknown, or a fill
+ * it could not book), which is why no new live orders are sent.
+ * Null for an order that traded or is waiting, and for one that carries no reason.
  */
 export function orderReason(order: Pick<Order, 'status' | 'error' | 'riskChecks'>): string | null {
+  if (order.status === 'submitted') return order.error ?? null
   if (order.status !== 'rejected' && order.status !== 'failed' && order.status !== 'expired' && order.status !== 'cancelled') return null
   return order.error ?? order.riskChecks.find((c) => c.outcome === 'fail')?.message ?? null
 }
