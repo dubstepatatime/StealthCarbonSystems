@@ -48,8 +48,11 @@ export interface RiskContext {
   policy: RiskPolicy
   portfolio: AgentPortfolio
   /**
-   * How much more capital the book holds than the agent is set to (its capital_usd above the policy capital, after
-   * the mark has settled what the cash allows), or zero. While it is above zero the book buys nothing; it sells.
+   * What the book still owes against the capital setting; while it is above zero the book buys nothing, and it
+   * can always sell. After a mark with every holding priced: min(capital_usd - setting, max(equity - setting, 0)),
+   * with capital_usd after the mark's payment and the equity the higher of this mark's mid-price equity and the
+   * last one recorded, less the payment. Before a mark, or after one with a holding unpriced: the whole of
+   * capital_usd above the setting. Never below zero.
    */
   capitalOwedUsd: Big
   /** Portfolio marked at mid prices. */

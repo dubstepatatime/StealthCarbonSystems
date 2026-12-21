@@ -282,7 +282,7 @@ describe('a book that lost money against its funding', () => {
     for (const o of buys) expect(owedChecks(o)).toEqual([])
   })
 
-  it('owes again, and stops buying, when prices recover after a dip to the setting or below', async () => {
+  it('owes again, and stops buying, when prices recover after a dip to the setting or below, and pays once the recovery holds at the next mark', async () => {
     // Funded with $8,000 at a setting of $2,500: $2,100 of cash and 0.05 BTC. Proposals only, so the book does not move between marks.
     const { agentId } = await owner('u_dip_recover', { plan: 'pilot', mode: 'approval', policyCapital: 2_500, liveCash: '2100', bookCapital: '8000' })
     await db.update(positions).set({ qty: '0.05', costUsd: '4000' }).where(and(eq(positions.agentId, agentId), eq(positions.ledger, 'live')))
@@ -300,19 +300,47 @@ describe('a book that lost money against its funding', () => {
       expect(owedChecks(o)).toEqual([])
     }
 
-    // BTC back at $80,000: the book is worth $6,100 and owes the $3,600 it holds above the setting. The mark pays
-    // the $2,100 of cash, $1,500 is still owed, and buys stop.
+    // BTC back at $80,000: the book is worth $6,100 and holds $3,600 above the setting, so buys stop at once. The
+    // last mark found it worth $2,450, so this mark pays nothing: one quote alone never moves the cash.
     btcMid = 80_000
     await runAgentTick(db, agentId, desk({ 'ETH-USD': 1 }), 'scheduled')
     const recovered = await liveBook(agentId)
-    expect(dec(recovered.cashUsd).eq(0)).toBe(true)
-    expect(dec(recovered.capitalUsd).eq(5900)).toBe(true)
+    expect(dec(recovered.cashUsd).eq(2100)).toBe(true)
+    expect(dec(recovered.capitalUsd).eq(8000)).toBe(true)
     const afterRecovery = (await buysOf(agentId)).filter((o) => !atDip.some((d) => d.id === o.id))
     expect(afterRecovery.length).toBeGreaterThan(0)
     for (const o of afterRecovery) {
       expect(o.status).toBe('rejected')
       expect(owedChecks(o)).toHaveLength(1)
     }
+
+    // The price holds for a second mark, so the move is real: the mark pays the $2,100 of cash, and $1,500 is still owed.
+    const seen = (await buysOf(agentId)).map((o) => o.id)
+    await runAgentTick(db, agentId, desk({ 'ETH-USD': 1 }), 'scheduled')
+    const held = await liveBook(agentId)
+    expect(dec(held.cashUsd).eq(0)).toBe(true)
+    expect(dec(held.capitalUsd).eq(5900)).toBe(true)
+    const afterHold = (await buysOf(agentId)).filter((o) => !seen.includes(o.id))
+    expect(afterHold.length).toBeGreaterThan(0)
+    for (const o of afterHold) {
+      expect(o.status).toBe('rejected')
+      expect(owedChecks(o)).toHaveLength(1)
+    }
+  })
+
+  it('writes the loss off once the rest is sold, though a remainder worth less than the minimum order is left', async () => {
+    // Funded with $8,000 at a setting of $2,500. The BTC was sold but for 0.00001 BTC (~$0.80, under the $1 minimum
+    // order), leaving $7,950 of cash. The breakers measure from this value.
+    const { agentId } = await owner('u_dust', { plan: 'pilot', mode: 'approval', policyCapital: 2_500, liveCash: '7950', bookCapital: '8000' })
+    await db.update(positions).set({ qty: '0.00001', costUsd: '0.8' }).where(and(eq(positions.agentId, agentId), eq(positions.ledger, 'live')))
+    await db.update(ledgers).set({ peakEquityUsd: '7950.8', dayStartEquityUsd: '7950.8' }).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live')))
+
+    // The remainder can never be sold, so the book holds no position: it pays what it holds above the setting and the rest of the loss is written off.
+    await runAgentTick(db, agentId, desk({}), 'scheduled')
+    const settled = await liveBook(agentId)
+    expect(dec(settled.capitalUsd).eq(2500)).toBe(true)
+    expect(dec(settled.cashUsd).lt(2500)).toBe(true)
+    expect(dec(settled.cashUsd).gt(2499)).toBe(true)
   })
 })
 
@@ -375,6 +403,49 @@ describe('a mark-to-market move', () => {
       expect(o.status).toBe('rejected')
       expect(owedChecks(o)).toHaveLength(1)
     }
+  })
+
+  it('with an inflated quote pays only what the last mark says the book holds above the setting (R5-1)', async () => {
+    // Funded with $8,000 at a setting of $2,500: $2,000 of cash and 0.0125 BTC (~$1,000). Its last mark found it
+    // worth $3,000, so it truly owes $500. Proposals only, so the book does not move between marks.
+    const { agentId } = await owner('u_spike', { plan: 'pilot', mode: 'approval', policyCapital: 2_500, liveCash: '2000', bookCapital: '8000' })
+    await db.update(positions).set({ qty: '0.0125', costUsd: '1000' }).where(and(eq(positions.agentId, agentId), eq(positions.ledger, 'live')))
+    await db.update(ledgers).set({ peakEquityUsd: '3000', dayStartEquityUsd: '3000' }).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live')))
+    await markedAt(agentId, '3000', '2000')
+
+    // One bad quote: BTC at $800,000, so the book reads $12,000. The spike adds nothing to the payment: the mark pays the $500.
+    btcMid = 800_000
+    await runAgentTick(db, agentId, desk({}), 'scheduled')
+    const spiked = await liveBook(agentId)
+    expect(dec(spiked.cashUsd).eq(1500)).toBe(true)
+    expect(dec(spiked.capitalUsd).eq(7500)).toBe(true)
+
+    // At the true price the book is worth the $2,500 setting, and nothing more is paid.
+    btcMid = 80_000
+    await runAgentTick(db, agentId, desk({}), 'scheduled')
+    const after = await liveBook(agentId)
+    expect(dec(after.cashUsd).eq(1500)).toBe(true)
+    expect(dec(after.capitalUsd).eq(7500)).toBe(true)
+    expect(dec((await lastSnapshot(agentId)).equityUsd).eq(2500)).toBe(true)
+  })
+
+  it('with a deflated quote does not unlock buys while the last mark found the book above the setting', async () => {
+    // Funded with $8,000, $0 of cash and 0.1 BTC, at a setting of $2,500; its last mark found it worth $8,000.
+    // Resumed, so the breakers start from this mark.
+    const { agentId } = await owner('u_dip_quote', { plan: 'pilot', mode: 'approval', policyCapital: 2_500, liveCash: '0', bookCapital: '8000' })
+    await db.update(ledgers).set({ rebaseBreakers: true }).where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, 'live')))
+    await markedAt(agentId, '8000', '0')
+
+    // One bad quote: BTC at $20,000, so the book reads $2,000, below the setting. Buys stay off at this mark.
+    btcMid = 20_000
+    await runAgentTick(db, agentId, exitAndBuy, 'scheduled')
+    const buys = await buysOf(agentId)
+    expect(buys.length).toBeGreaterThan(0)
+    for (const o of buys) {
+      expect(o.status).toBe('rejected')
+      expect(owedChecks(o)).toHaveLength(1)
+    }
+    expect(dec((await liveBook(agentId)).capitalUsd).eq(8000)).toBe(true)
   })
 })
 

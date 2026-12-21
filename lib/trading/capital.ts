@@ -27,23 +27,36 @@ export interface CapitalSettlement {
  * cash allows of that. A price dip or a bad quote lowers what is owed at this mark only, never the funding
  * record: a loss against the funding is written off only once it is realised, when the book holds no position
  * after paying (its equity is then its cash, exactly), by setting the funding record to the setting.
+ *
+ * A mark weighs the equity differently for each purpose, so that no single quote moves money or unlocks buys:
+ * it pays at `payEquityUsd` (at most `equityUsd`) and gates buys at `gateEquityUsd` less what was paid. Both
+ * default to `equityUsd`, as at a save, where there are no prices.
  */
-export function settleCapital(input: { capitalUsd: Big; settingUsd: Big; equityUsd: Big; cashUsd: Big; holdsPosition: boolean }): CapitalSettlement {
+export function settleCapital(input: {
+  capitalUsd: Big
+  settingUsd: Big
+  equityUsd: Big
+  cashUsd: Big
+  holdsPosition: boolean
+  payEquityUsd?: Big
+  gateEquityUsd?: Big
+}): CapitalSettlement {
   const { settingUsd: setting, equityUsd: equity } = input
   const owedRecord = maxBig(input.capitalUsd.minus(setting), ZERO)
-  const owed = minBig(owedRecord, maxBig(equity.minus(setting), ZERO))
+  const owed = minBig(owedRecord, maxBig((input.payEquityUsd ?? equity).minus(setting), ZERO))
   const paid = minBig(maxBig(input.cashUsd, ZERO), owed)
   let capital = input.capitalUsd.minus(paid)
   if (!input.holdsPosition && capital.gt(setting)) capital = setting
   const after = equity.minus(paid)
-  // What is paid is at most the equity above the setting, so the equity is above zero whenever something is paid.
+  // What is paid is at most the paying equity above the setting, and that equity is at most the equity, so the
+  // equity is above zero whenever something is paid.
   const rebase = (baseline: Big) => (paid.gt(0) ? baseline.times(after).div(equity).round(18) : baseline)
   return {
     paidUsd: paid,
     cashUsd: input.cashUsd.minus(paid),
     capitalUsd: capital,
     equityUsd: after,
-    owedUsd: maxBig(minBig(capital.minus(setting), maxBig(after.minus(setting), ZERO)), ZERO),
+    owedUsd: maxBig(minBig(capital.minus(setting), maxBig((input.gateEquityUsd ?? equity).minus(paid).minus(setting), ZERO)), ZERO),
     rebase,
   }
 }
