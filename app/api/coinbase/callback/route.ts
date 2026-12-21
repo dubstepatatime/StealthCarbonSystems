@@ -12,6 +12,15 @@ import { open, sha256 } from '@/lib/security/crypto'
 
 export const dynamic = 'force-dynamic'
 
+/**
+ * What an audit entry says about the request to revoke a grant this callback was just given and does not keep.
+ * Coinbase answers a revoke request the same whether or not it worked, so neither sentence says the grant ended.
+ */
+const revokingNewGrant = (accepted: boolean) =>
+  accepted
+    ? ' Coinbase accepted the request to revoke the permissions it just granted, but its answer does not show whether that worked: check this app\'s access in your Coinbase settings.'
+    : ' The request to revoke the permissions Coinbase just granted could not be sent or was refused: check this app\'s access in your Coinbase settings.'
+
 /** Where Coinbase sends the user back. Every failure lands on the desk with a fixed code; nothing from the query is echoed. */
 export async function GET(request: Request) {
   const back = (code: string) => NextResponse.redirect(`${env.appUrl()}/desk?msg=${code}`)
@@ -35,7 +44,7 @@ export async function GET(request: Request) {
     if (refusal) {
       const revokeRequestAccepted = await revokeGrant(tokens)
       const why = { unexpected_scopes: 'unexpected permissions', scopes_not_stated: 'Coinbase did not state which permissions it granted', not_refreshable: 'the link could not be renewed' }[refusal]
-      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: `Coinbase link refused: ${why}.`, metadata: { reason: refusal, extra, revokeRequestAccepted } })
+      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: `Coinbase link refused: ${why}.${revokingNewGrant(revokeRequestAccepted)}`, metadata: { reason: refusal, extra, revokeRequestAccepted } })
       return back('link-refused')
     }
     const coinbaseUserId = await fetchCoinbaseUserId(tokens.accessToken)
@@ -55,7 +64,7 @@ export async function GET(request: Request) {
     if (saved === 'busy') {
       // A run held the agent for longer than linking waits. Nothing was stored, so Coinbase is asked to revoke the grant just made.
       const revokeRequestAccepted = await revokeGrant(tokens)
-      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: 'Coinbase link not saved: the agent was busy with a run. Link again in a moment.', metadata: { reason: 'agent_busy', revokeRequestAccepted } })
+      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: `Coinbase link not saved: the agent was busy with a run. Link again in a moment.${revokingNewGrant(revokeRequestAccepted)}`, metadata: { reason: 'agent_busy', revokeRequestAccepted } })
       return back('busy')
     }
     // Every scope here passed the check above, so the list is the whole truth about what the token can do.
