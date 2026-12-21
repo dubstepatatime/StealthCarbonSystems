@@ -24,7 +24,7 @@ import { isRiskAcknowledged } from './disclosure'
 import { defaultPolicy, proposalExpiresAt } from './limits'
 import { dec, maxBig, toDecimalString, usd, ZERO, type Big } from './money'
 import { createPaperBroker } from './paper-broker'
-import { applyFill } from './portfolio'
+import { applyFill, LedgerError } from './portfolio'
 import { checkHalts, evaluateIntent, HALT_MESSAGES, type RiskContext } from './risk'
 import type { AgentPortfolio, Ledger, OrderStatus, RiskDecision, Side, TradeIntent } from './types'
 
@@ -220,26 +220,43 @@ const STATUS_OF: Record<PlaceOrderResult['status'], OrderStatus> = { filled: 'fi
  * here, and reconciling asks about the same order again on every run, so this is what keeps a fill from
  * being booked twice: a crash cannot leave the book changed and the order still unsettled. It throws, and
  * books nothing, when the book itself is gone.
+ *
+ * The exchange's id is written first, in its own statement, so a booking that fails cannot lose it: it is
+ * how later runs read the order back, and an order with one is never closed as never placed. A live order
+ * whose booking fails stays `submitted`, and keeps blocking new live orders, with a fixed reason on it; the
+ * error is then thrown on.
  */
 async function record(db: Db, agent: Agent, ledger: Ledger, order: { id: string; productId: string; side: Side }, result: PlaceOrderResult, portfolio: AgentPortfolio): Promise<Sent> {
   let next = portfolio
   const patch: Partial<typeof orders.$inferInsert> = { status: STATUS_OF[result.status], ...(result.exchangeOrderId ? { exchangeOrderId: result.exchangeOrderId } : {}) }
-  await db.transaction(async (tx) => {
-    const fill = result.status === 'filled' || result.status === 'partially_filled' ? result.fill : null
-    if (fill) {
-      const applied = applyFill(portfolio, order.productId, order.side, fill)
-      next = applied.portfolio
-      await savePortfolio(tx, agent.id, ledger, portfolio, next, applied.realizedPnlUsd)
-      Object.assign(patch, { filledBaseSize: toDecimalString(fill.baseSize), filledQuoteUsd: toDecimalString(fill.quoteUsd), feeUsd: toDecimalString(fill.feeUsd), avgPrice: toDecimalString(fill.price), realizedPnlUsd: toDecimalString(applied.realizedPnlUsd), completedAt: new Date() })
-    } else if (result.status === 'cancelled' || result.status === 'failed') {
-      Object.assign(patch, { error: result.reason.slice(0, 300), completedAt: new Date() })
-    }
-    const [settled] = await tx.update(orders).set(patch).where(and(eq(orders.id, order.id), eq(orders.status, 'submitted'))).returning({ id: orders.id })
-    if (!settled) throw new Error('The order is no longer unsettled; nothing was booked.')
-    if (fill) await audit(tx, { userId: agent.userId, actor: 'agent', action: 'agent.order.filled', targetType: 'order', targetId: order.id, summary: `${ledger === 'paper' ? 'Paper ' : ''}${order.side === 'BUY' ? 'bought' : 'sold'} ${fill.baseSize.toFixed()} ${order.productId.split('-')[0]} for $${usd(fill.quoteUsd)}.` })
-  })
+  if (result.exchangeOrderId) await db.update(orders).set({ exchangeOrderId: result.exchangeOrderId }).where(and(eq(orders.id, order.id), eq(orders.status, 'submitted')))
+  try {
+    await db.transaction(async (tx) => {
+      const fill = result.status === 'filled' || result.status === 'partially_filled' ? result.fill : null
+      if (fill) {
+        const applied = applyFill(portfolio, order.productId, order.side, fill)
+        next = applied.portfolio
+        await savePortfolio(tx, agent.id, ledger, portfolio, next, applied.realizedPnlUsd)
+        Object.assign(patch, { filledBaseSize: toDecimalString(fill.baseSize), filledQuoteUsd: toDecimalString(fill.quoteUsd), feeUsd: toDecimalString(fill.feeUsd), avgPrice: toDecimalString(fill.price), realizedPnlUsd: toDecimalString(applied.realizedPnlUsd), completedAt: new Date() })
+      } else if (result.status === 'cancelled' || result.status === 'failed') {
+        Object.assign(patch, { error: result.reason.slice(0, 300), completedAt: new Date() })
+      }
+      const [settled] = await tx.update(orders).set(patch).where(and(eq(orders.id, order.id), eq(orders.status, 'submitted'))).returning({ id: orders.id })
+      if (!settled) throw new Error('The order is no longer unsettled; nothing was booked.')
+      if (fill) await audit(tx, { userId: agent.userId, actor: 'agent', action: 'agent.order.filled', targetType: 'order', targetId: order.id, summary: `${ledger === 'paper' ? 'Paper ' : ''}${order.side === 'BUY' ? 'bought' : 'sold'} ${fill.baseSize.toFixed()} ${order.productId.split('-')[0]} for $${usd(fill.quoteUsd)}.` })
+    })
+  } catch (err) {
+    const why = err instanceof LedgerError ? (order.side === 'BUY' ? NOT_BOOKED_OVER_CASH : NOT_BOOKED_OVER_HOLDINGS) : NOT_BOOKED_YET
+    if (ledger === 'live') await db.update(orders).set({ error: why }).where(and(eq(orders.id, order.id), eq(orders.status, 'submitted')))
+    throw err
+  }
   return { portfolio: next, status: STATUS_OF[result.status], ...((result.status === 'cancelled' || result.status === 'failed') && { reason: result.reason.slice(0, 300) }) }
 }
+
+/** Why a live order the exchange reported is still unsettled after its booking failed. Shown on the desk. */
+const NOT_BOOKED_OVER_CASH = 'Filled at Coinbase but could not be booked: it cost more than the agent has in cash. No new live orders are sent until it is resolved.'
+const NOT_BOOKED_OVER_HOLDINGS = 'Filled at Coinbase but could not be booked: it sold more than the agent holds. No new live orders are sent until it is resolved.'
+const NOT_BOOKED_YET = 'Not booked yet: Coinbase reported this order, but it could not be recorded. The next run will try again.'
 
 /**
  * How long after it was sent an order the exchange does not list is taken as never placed. Orders are
