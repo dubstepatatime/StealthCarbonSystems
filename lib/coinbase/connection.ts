@@ -28,10 +28,12 @@ function unseal(sealed: string, userId: string, kind: 'access' | 'refresh'): str
 type StoredTokens = Pick<typeof coinbaseConnections.$inferSelect, 'accessTokenEnc' | 'refreshTokenEnc' | 'accessExpiresAt'>
 
 /**
- * Revoke a stored link at Coinbase. The refresh token is what matters: the
+ * Ask Coinbase to revoke a stored link. The refresh token is what matters: the
  * stored access token has usually expired, and is only sent while it is still
- * live. False when the refresh token could not be read or Coinbase did not
- * accept the request; the caller removes the local tokens either way.
+ * live. True when Coinbase accepted the request, which is not proof the grant
+ * ended (Coinbase answers 200 whether or not a revoke worked). False when the
+ * refresh token could not be read or the request could not be sent or was
+ * refused; the caller removes the local tokens either way.
  */
 async function revokeStored(userId: string, row: StoredTokens): Promise<boolean> {
   const refreshToken = row.refreshTokenEnc ? unseal(row.refreshTokenEnc, userId, 'refresh') : null
@@ -134,17 +136,18 @@ export async function beginLink(db: Db, userId: string, now = new Date()): Promi
 }
 
 /**
- * Store a new link, replacing any earlier one. The earlier grant is revoked at
- * Coinbase once the new tokens are safely stored (a failed save must not cost
- * the user the link they had). `previousRevoked` is null when there was
- * nothing to replace.
+ * Store a new link, replacing any earlier one. Coinbase is asked to revoke the
+ * earlier grant once the new tokens are safely stored (a failed save must not
+ * cost the user the link they had). `previousRevokeRequestAccepted` says
+ * whether Coinbase accepted that request, and is null when there was nothing
+ * to replace.
  *
  * Replacing a link ends the grant a run may be using, and a link to a different
  * Coinbase account resets the live book. So it waits, about ten seconds at most,
  * for the agent's lease, and holds it while it saves. 'busy' when the lease was
  * still taken: nothing was stored, and the earlier link is as it was.
  */
-export async function saveConnection(db: Db, userId: string, tokens: TokenSet, coinbaseUserId: string): Promise<{ previousRevoked: boolean | null } | 'busy'> {
+export async function saveConnection(db: Db, userId: string, tokens: TokenSet, coinbaseUserId: string): Promise<{ previousRevokeRequestAccepted: boolean | null } | 'busy'> {
   if (!tokens.refreshToken) throw new OAuthError('no_refresh_token')
   const [agent] = await db.select({ id: agents.id }).from(agents).where(eq(agents.userId, userId))
   const stored = async () => (await db.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId)))[0]
@@ -171,7 +174,7 @@ export async function saveConnection(db: Db, userId: string, tokens: TokenSet, c
       if (leased && previous && previous.coinbaseUserId !== coinbaseUserId) await resetLiveBook(tx, leased.id, userId)
       await tx.insert(coinbaseConnections).values(values).onConflictDoUpdate({ target: coinbaseConnections.userId, set: values })
     })
-    return { previousRevoked: previous ? await revokeStored(userId, previous) : null }
+    return { previousRevokeRequestAccepted: previous ? await revokeStored(userId, previous) : null }
   } finally {
     if (leased) await releaseLease(db, leased.id)
   }
@@ -222,7 +225,7 @@ export async function markNeedsReauth(db: Db, userId: string, reason: string): P
 }
 
 /**
- * Unlink: revoke the grant at Coinbase, delete the tokens and reset the live book. It holds the agent's
+ * Unlink: ask Coinbase to revoke the grant, delete the tokens and reset the live book. It holds the agent's
  * lease throughout, so no run is using the link meanwhile; 'busy' when the lease is taken, and then
  * nothing was changed.
  */
@@ -232,7 +235,7 @@ export async function disconnect(db: Db, userId: string): Promise<'unlinked' | '
   try {
     const [row] = await db.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
     if (!row) return 'unlinked'
-    const revoked = await revokeStored(userId, row)
+    const revokeRequestAccepted = await revokeStored(userId, row)
     await db.transaction(async (tx) => {
       await tx.delete(coinbaseConnections).where(eq(coinbaseConnections.userId, userId))
       if (agent) await resetLiveBook(tx, agent.id, userId)
@@ -240,10 +243,11 @@ export async function disconnect(db: Db, userId: string): Promise<'unlinked' | '
         userId,
         actor: 'user',
         action: 'coinbase.unlinked',
-        summary: revoked
-          ? 'Coinbase account unlinked and tokens deleted. Coinbase accepted the request to revoke this app\'s access.'
-          : 'Coinbase account unlinked and tokens deleted. Coinbase did not confirm the revoke: remove this app in your Coinbase settings to be sure.',
-        metadata: { revoked },
+        // Coinbase answers a revoke request the same whether or not it worked, so the summary never says access ended.
+        summary: revokeRequestAccepted
+          ? 'Coinbase account unlinked and tokens deleted. Coinbase accepted the request to revoke this app\'s access, but its answer does not show whether access ended: check this app\'s access in your Coinbase settings.'
+          : 'Coinbase account unlinked and tokens deleted. The request to revoke this app\'s access could not be sent or was refused: check this app\'s access in your Coinbase settings.',
+        metadata: { revokeRequestAccepted },
       })
     })
     return 'unlinked'

@@ -67,6 +67,10 @@ beforeEach(() => {
 const HOUR = 3_600_000
 const tokenSet = (name: string, expiresInMs: number, scopes: readonly string[] = REQUESTED_SCOPES): TokenSet => ({ accessToken: `access_${name}`, refreshToken: `refresh_${name}`, expiresAt: new Date(Date.now() + expiresInMs), scopes: [...scopes] })
 const linkRow = async (userId: string) => (await db.select().from(coinbaseConnections).where(eq(coinbaseConnections.userId, userId)))[0]
+/** Coinbase answers a revoke request the same whether or not it worked, so every summary about one ends with this advice. */
+const CHECK_COINBASE = /check this app's access in your Coinbase settings/
+/** Wording that would claim a revoke worked, which no answer from Coinbase can show. */
+const CLAIMS_REVOKED = /was revoked|revoked at Coinbase|access (was )?removed/
 const auditRows = (userId: string, action: string) => db.select().from(auditEvents).where(and(eq(auditEvents.userId, userId), eq(auditEvents.action, action))).orderBy(auditEvents.id)
 
 /** Come back from Coinbase's consent screen as `userId`, with the token endpoint answering `tokenResponse`. */
@@ -80,7 +84,7 @@ async function finishLink(userId: string, tokenResponse: Record<string, unknown>
 }
 
 describe('unlinking (cb-05)', () => {
-  it('revokes the refresh token at Coinbase, not the expired access token, and records that Coinbase accepted', async () => {
+  it('asks Coinbase to revoke the refresh token, not the expired access token, and records that Coinbase accepted the request', async () => {
     const userId = await seedUser(db, 'u_unlink')
     await saveConnection(db, userId, tokenSet('unlink', -HOUR), coinbase.accountId)
 
@@ -89,8 +93,20 @@ describe('unlinking (cb-05)', () => {
     expect(coinbase.revoked).toEqual([{ token: 'refresh_unlink', authorization: null, clientId: 'client_test_only' }])
     expect(await linkRow(userId)).toBeUndefined()
     const [entry] = await auditRows(userId, 'coinbase.unlinked')
-    expect(entry.metadata).toEqual({ revoked: true })
-    expect(entry.summary).toMatch(/Coinbase accepted/)
+    expect(entry.metadata).toEqual({ revokeRequestAccepted: true })
+    expect(entry.summary).toMatch(/Coinbase accepted the request to revoke this app's access/)
+  })
+
+  it('still tells the owner to check Coinbase when Coinbase accepted the request, and never says access was removed', async () => {
+    const userId = await seedUser(db, 'u_unlink_check')
+    await saveConnection(db, userId, tokenSet('check', -HOUR), coinbase.accountId)
+
+    await disconnect(db, userId)
+
+    const [entry] = await auditRows(userId, 'coinbase.unlinked')
+    expect(entry.metadata).toEqual({ revokeRequestAccepted: true })
+    expect(entry.summary).toMatch(CHECK_COINBASE)
+    expect(entry.summary).not.toMatch(CLAIMS_REVOKED)
   })
 
   it('also revokes the access token while it is still live', async () => {
@@ -102,7 +118,7 @@ describe('unlinking (cb-05)', () => {
     expect(coinbase.revoked.map((r) => r.token)).toEqual(['refresh_live', 'access_live'])
   })
 
-  it.each([['an error status', 503 as const], ['no connection', 'down' as const]])('still deletes the local tokens when the revoke meets %s, and the audit entry says it was not confirmed', async (_name, behaviour) => {
+  it.each([['an error status', 503 as const], ['no connection', 'down' as const]])('still deletes the local tokens when the revoke request meets %s, and the audit entry says the request did not go through', async (_name, behaviour) => {
     const userId = await seedUser(db, `u_unlink_${behaviour}`)
     await saveConnection(db, userId, tokenSet('fail', -HOUR), coinbase.accountId)
     coinbase.revoke = behaviour
@@ -112,8 +128,9 @@ describe('unlinking (cb-05)', () => {
     expect(coinbase.revoked.map((r) => r.token)).toEqual(['refresh_fail'])
     expect(await linkRow(userId)).toBeUndefined()
     const [entry] = await auditRows(userId, 'coinbase.unlinked')
-    expect(entry.metadata).toEqual({ revoked: false })
-    expect(entry.summary).toMatch(/did not confirm/)
+    expect(entry.metadata).toEqual({ revokeRequestAccepted: false })
+    expect(entry.summary).toMatch(/request to revoke this app's access could not be sent or was refused/)
+    expect(entry.summary).toMatch(CHECK_COINBASE)
   })
 })
 
@@ -129,7 +146,7 @@ describe('linking (cb-05, cb-06)', () => {
     expect(coinbase.revoked.map((r) => r.token)).toEqual(['refresh_noscope', 'access_noscope'])
     expect(await auditRows(userId, 'coinbase.linked')).toHaveLength(0)
     const [entry] = await auditRows(userId, 'coinbase.link.refused')
-    expect(entry.metadata).toMatchObject({ reason: 'scopes_not_stated', revoked: true })
+    expect(entry.metadata).toMatchObject({ reason: 'scopes_not_stated', revokeRequestAccepted: true })
   })
 
   it('still refuses a scope outside the list this app asks for', async () => {
@@ -153,7 +170,8 @@ describe('linking (cb-05, cb-06)', () => {
     const [entry] = await auditRows(userId, 'coinbase.linked')
     for (const scope of REQUESTED_SCOPES) expect(entry.summary).toContain(scope)
     expect(entry.summary).toMatch(/can place buy and sell orders/)
-    expect(entry.metadata).toEqual({ scopes: [...REQUESTED_SCOPES], previousRevoked: null })
+    expect(entry.metadata).toEqual({ scopes: [...REQUESTED_SCOPES], previousRevokeRequestAccepted: null })
+    expect(entry.summary).not.toMatch(/revoke/i)
   })
 
   it('describes a read-only grant as one that cannot trade', async () => {
@@ -168,7 +186,7 @@ describe('linking (cb-05, cb-06)', () => {
     expect(entry.summary).toMatch(/cannot place orders/)
   })
 
-  it('revokes the refresh token of the link it replaces, and says so', async () => {
+  it('asks Coinbase to revoke the refresh token of the link it replaces, says it asked, and still tells the owner to check Coinbase', async () => {
     const userId = await seedUser(db, 'u_relink')
     await saveConnection(db, userId, tokenSet('old', -HOUR), coinbase.accountId)
 
@@ -177,8 +195,24 @@ describe('linking (cb-05, cb-06)', () => {
     expect(coinbase.revoked.map((r) => r.token)).toEqual(['refresh_old'])
     expect(await getAccessToken(db, userId)).toBe('access_new')
     const [entry] = await auditRows(userId, 'coinbase.linked')
-    expect(entry.metadata).toMatchObject({ previousRevoked: true })
-    expect(entry.summary).toMatch(/previous link was revoked/)
+    expect(entry.metadata).toMatchObject({ previousRevokeRequestAccepted: true })
+    expect(entry.summary).toMatch(/Coinbase accepted the request to revoke the previous link/)
+    expect(entry.summary).toMatch(CHECK_COINBASE)
+    expect(entry.summary).not.toMatch(CLAIMS_REVOKED)
+  })
+
+  it('says so, with the same advice, when the request to revoke the link it replaces was refused', async () => {
+    const userId = await seedUser(db, 'u_relink_refused')
+    await saveConnection(db, userId, tokenSet('old_refused', -HOUR), coinbase.accountId)
+    coinbase.revoke = 503
+
+    expect(await finishLink(userId, granted('new_refused', REQUESTED_SCOPES.join(' ')))).toBe('linked')
+
+    expect(coinbase.revoked.map((r) => r.token)).toEqual(['refresh_old_refused'])
+    const [entry] = await auditRows(userId, 'coinbase.linked')
+    expect(entry.metadata).toMatchObject({ previousRevokeRequestAccepted: false })
+    expect(entry.summary).toMatch(/request to revoke the previous link could not be sent or was refused/)
+    expect(entry.summary).toMatch(CHECK_COINBASE)
   })
 })
 
@@ -266,7 +300,7 @@ describe('unlinking or relinking while a run holds the agent (lease-01)', () => 
     expect(await liveState(agentId)).toEqual(before)
     expect(await auditRows(userId, 'coinbase.linked')).toHaveLength(0)
     const [entry] = await auditRows(userId, 'coinbase.link.refused')
-    expect(entry.metadata).toEqual({ reason: 'agent_busy', revoked: true })
+    expect(entry.metadata).toEqual({ reason: 'agent_busy', revokeRequestAccepted: true })
   })
 
   it('the callback saves the link once the run lets go of the agent, and only then resets the live book for the new account', async () => {
@@ -311,10 +345,12 @@ describe('a stored token that cannot be decrypted (cb-08)', () => {
     // Nothing was sent to Coinbase: there was no readable token to send.
     expect(coinbase.tokenCalls).toBe(0)
 
-    // Unlinking such a row still removes it, and does not claim a revoke that could not happen.
+    // Unlinking such a row still removes it, and does not claim a revoke request that could not be sent.
     await disconnect(db, userId)
     expect(await linkRow(userId)).toBeUndefined()
-    expect((await auditRows(userId, 'coinbase.unlinked'))[0].metadata).toEqual({ revoked: false })
+    const [entry] = await auditRows(userId, 'coinbase.unlinked')
+    expect(entry.metadata).toEqual({ revokeRequestAccepted: false })
+    expect(entry.summary).toMatch(CHECK_COINBASE)
   })
 
   it('leaves a readable link alone', async () => {

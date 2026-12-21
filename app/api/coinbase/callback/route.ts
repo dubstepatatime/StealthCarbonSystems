@@ -33,9 +33,9 @@ export async function GET(request: Request) {
     // Refuse when Coinbase granted more than we asked for, did not say what it granted (nothing to check), or gave no way to refresh.
     const refusal = extra.length ? 'unexpected_scopes' : !tokens.scopes.length ? 'scopes_not_stated' : !tokens.refreshToken ? 'not_refreshable' : null
     if (refusal) {
-      const revoked = await revokeGrant(tokens)
+      const revokeRequestAccepted = await revokeGrant(tokens)
       const why = { unexpected_scopes: 'unexpected permissions', scopes_not_stated: 'Coinbase did not state which permissions it granted', not_refreshable: 'the link could not be renewed' }[refusal]
-      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: `Coinbase link refused: ${why}.`, metadata: { reason: refusal, extra, revoked } })
+      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: `Coinbase link refused: ${why}.`, metadata: { reason: refusal, extra, revokeRequestAccepted } })
       return back('link-refused')
     }
     const coinbaseUserId = await fetchCoinbaseUserId(tokens.accessToken)
@@ -53,15 +53,21 @@ export async function GET(request: Request) {
       return back('link-taken')
     }
     if (saved === 'busy') {
-      // A run held the agent for longer than linking waits. Nothing was stored, so the grant just made is revoked.
-      const revoked = await revokeGrant(tokens)
-      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: 'Coinbase link not saved: the agent was busy with a run. Link again in a moment.', metadata: { reason: 'agent_busy', revoked } })
+      // A run held the agent for longer than linking waits. Nothing was stored, so Coinbase is asked to revoke the grant just made.
+      const revokeRequestAccepted = await revokeGrant(tokens)
+      await audit(db, { userId: user.id, actor: 'system', action: 'coinbase.link.refused', summary: 'Coinbase link not saved: the agent was busy with a run. Link again in a moment.', metadata: { reason: 'agent_busy', revokeRequestAccepted } })
       return back('busy')
     }
     // Every scope here passed the check above, so the list is the whole truth about what the token can do.
-    const { previousRevoked } = saved
-    const replaced = previousRevoked === null ? '' : previousRevoked ? ' The previous link was revoked at Coinbase.' : ' Coinbase did not confirm revoking the previous link.'
-    await audit(db, { userId: user.id, actor: 'user', action: 'coinbase.linked', summary: `Coinbase account linked. ${describeGrant(tokens.scopes)}${replaced}`, metadata: { scopes: tokens.scopes, previousRevoked } })
+    const { previousRevokeRequestAccepted } = saved
+    // Coinbase answers a revoke request the same whether or not it worked, so the summary never says the previous link ended.
+    const replaced =
+      previousRevokeRequestAccepted === null
+        ? ''
+        : previousRevokeRequestAccepted
+          ? ' Coinbase accepted the request to revoke the previous link, but its answer does not show whether that link ended: check this app\'s access in your Coinbase settings.'
+          : ' The request to revoke the previous link could not be sent or was refused: check this app\'s access in your Coinbase settings.'
+    await audit(db, { userId: user.id, actor: 'user', action: 'coinbase.linked', summary: `Coinbase account linked. ${describeGrant(tokens.scopes)}${replaced}`, metadata: { scopes: tokens.scopes, previousRevokeRequestAccepted } })
     return back('linked')
   } catch {
     return back('link-failed')
