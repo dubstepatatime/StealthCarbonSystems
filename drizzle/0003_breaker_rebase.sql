@@ -1,0 +1,1 @@
+ALTER TABLE "ledgers" ADD COLUMN "rebase_breakers" boolean DEFAULT false NOT NULL;
