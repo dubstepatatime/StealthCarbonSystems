@@ -9,8 +9,9 @@ import 'server-only'
 import { and, desc, eq } from 'drizzle-orm'
 import type { Plan } from '@/lib/billing/plans'
 import type { Db } from '@/lib/db/client'
-import { agents, equitySnapshots, ledgers } from '@/lib/db/schema'
+import { agents, equitySnapshots, ledgers, positions } from '@/lib/db/schema'
 import { audit } from '@/lib/security/audit'
+import { settleCapital } from './capital'
 import { isRiskAcknowledged, RISK_DISCLOSURE_VERSION } from './disclosure'
 import { acquireLease, releaseLease } from './engine'
 import { defaultPolicy, parseRiskPolicy, PolicyError } from './limits'
@@ -60,24 +61,28 @@ export interface SettingsChange {
 export type SettingsOutcome = 'saved' | 'busy' | 'capital' | 'invalid' | 'need-ack'
 
 /**
- * Save the agent's settings. Each book records the capital it is funded with, and every save moves each
- * book's cash by the difference between the new capital and that book's own, even when the capital is
- * unchanged: a book that could not give back all of an earlier cut still owes the rest.
+ * Save the agent's settings. Each book records the capital it is funded with, and every save settles each
+ * book against the new capital, even when the capital is unchanged: a book that could not give back all of
+ * an earlier cut may still owe some of it.
  *
  * The capital limit depends on the mode being saved (see `capitalLimitUsd`), so an owner whose capital is
  * above a downgraded plan's live limit can still switch to paper, or lower capital, instead of having every
  * save refused.
  *
- * No book refuses a save. Each one, live or paper, in any mode, takes what it can and stops at zero cash, and
- * keeps the rest of its funding on record; a raise is always added in full, so afterwards no book is funded
- * with less than the capital. A book funded with more owes the difference: it buys nothing until each mark
- * has paid it back from the cash its sales raise (see the engine's markBook), and it can always sell. So an
- * owner can always save a capital the plan allows, and the agent can always manage what the book holds.
+ * No book refuses a save. A capital above a book's funding is added to its cash in full, so afterwards no book
+ * is funded with less than the capital. Otherwise the book is settled as a mark settles it (`settleCapital`):
+ * it pays from its cash what it holds above the new capital, at most its funding above it, and stops at zero
+ * cash, keeping the rest of its funding on record; with no position left, a loss against the funding is
+ * realised and written off. A save never takes more cash than the book owes at the new capital. A book that
+ * still owes buys nothing until its marks have paid it from the cash its sales raise (see the engine's
+ * markBook), and it can always sell. So an owner can always save a capital the plan allows, and the agent can
+ * always manage what the book holds.
  *
  * A capital change is not a profit or a loss. Each book's peak and day-start equity are scaled by the
  * same factor as its equity, which keeps the drawdown and the day's loss exactly where they were, and
  * the new equity is recorded so the next day does not open at a figure from before the change.
- * There are no prices here: the equity is the last one recorded for the book, or its cash if it has never run.
+ * There are no prices here: the equity of a book with no position is its cash; of one with a position, the
+ * last equity recorded for it, or its cash if it has never run.
  *
  * The risk acknowledgement is recorded only when one is taken: the owner ticked it and none of the current
  * disclosure is on record. A save never touches one already recorded, so an acknowledgement of an older
@@ -105,24 +110,34 @@ export async function saveAgentSettings(db: Db, userId: string, agentId: string,
       const books = await tx.select().from(ledgers).where(eq(ledgers.agentId, agentId))
       for (const b of books) {
         const cash = dec(b.cashUsd)
-        const delta = capital.minus(b.capitalUsd)
-        const applied = maxBig(delta, cash.neg())
-        if (applied.eq(0)) continue
+        const book = and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, b.ledger))
         const [last] = await tx
           .select({ equityUsd: equitySnapshots.equityUsd })
           .from(equitySnapshots)
           .where(and(eq(equitySnapshots.agentId, agentId), eq(equitySnapshots.ledger, b.ledger)))
           .orderBy(desc(equitySnapshots.at), desc(equitySnapshots.id))
           .limit(1)
-        const equity = last ? dec(last.equityUsd) : cash
-        const next = maxBig(equity.plus(applied), ZERO)
-        // With no equity there is no ratio to keep; moving the baselines by the amount at least hides nothing.
-        const rebased = (baseline: string) => (equity.gt(0) ? dec(baseline).times(next).div(equity) : maxBig(dec(baseline).plus(applied), ZERO))
+        if (capital.gt(b.capitalUsd)) {
+          // A raise above the funding is added in full.
+          const added = capital.minus(b.capitalUsd)
+          const equity = last ? dec(last.equityUsd) : cash
+          const next = maxBig(equity.plus(added), ZERO)
+          // With no equity there is no ratio to keep; moving the baselines by the amount at least hides nothing.
+          const rebased = (baseline: string) => (equity.gt(0) ? dec(baseline).times(next).div(equity) : maxBig(dec(baseline).plus(added), ZERO))
+          await tx.update(ledgers).set({ cashUsd: stored(cash.plus(added)), capitalUsd: stored(capital), peakEquityUsd: stored(rebased(b.peakEquityUsd)), dayStartEquityUsd: stored(rebased(b.dayStartEquityUsd)) }).where(book)
+          if (last) await tx.insert(equitySnapshots).values({ agentId, ledger: b.ledger, at: now, equityUsd: stored(next), cashUsd: stored(cash.plus(added)) })
+          continue
+        }
+        const held = (await tx.select({ qty: positions.qty }).from(positions).where(and(eq(positions.agentId, agentId), eq(positions.ledger, b.ledger)))).some((p) => dec(p.qty).gt(0))
+        // With no position the equity is the cash, exactly; with one, there are no prices here, so the last mark's.
+        const equity = held && last ? dec(last.equityUsd) : cash
+        const s = settleCapital({ capitalUsd: dec(b.capitalUsd), settingUsd: capital, equityUsd: equity, cashUsd: cash, holdsPosition: held })
+        if (s.paidUsd.eq(0) && s.capitalUsd.eq(b.capitalUsd)) continue
         await tx
           .update(ledgers)
-          .set({ cashUsd: stored(cash.plus(applied)), capitalUsd: stored(dec(b.capitalUsd).plus(applied)), peakEquityUsd: stored(rebased(b.peakEquityUsd)), dayStartEquityUsd: stored(rebased(b.dayStartEquityUsd)) })
-          .where(and(eq(ledgers.agentId, agentId), eq(ledgers.ledger, b.ledger)))
-        if (last) await tx.insert(equitySnapshots).values({ agentId, ledger: b.ledger, at: now, equityUsd: stored(next), cashUsd: stored(cash.plus(applied)) })
+          .set({ cashUsd: stored(s.cashUsd), capitalUsd: stored(s.capitalUsd), peakEquityUsd: stored(s.rebase(dec(b.peakEquityUsd))), dayStartEquityUsd: stored(s.rebase(dec(b.dayStartEquityUsd))) })
+          .where(book)
+        if (last && s.paidUsd.gt(0)) await tx.insert(equitySnapshots).values({ agentId, ledger: b.ledger, at: now, equityUsd: stored(s.equityUsd), cashUsd: stored(s.cashUsd) })
       }
       await tx
         .update(agents)

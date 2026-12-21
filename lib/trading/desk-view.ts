@@ -97,8 +97,8 @@ function sellLine(status: AgentStatus, { link, platformHalted, unsettledLiveOrde
  * saved. Null when it holds the capital or less, or has no row yet (it opens at the capital).
  *
  * `equityUsd` is the book's equity when every holding is priced (else null). With it, the line promises no
- * more than the book holds above the capital, as the next mark works it out: a loss against the funding is
- * written off there, not returned by sales. Without it, the line uses the funding alone.
+ * more than the book holds above the capital, as the next mark works it out: the buy gate uses the same figure.
+ * Without it, the line uses the funding alone.
  */
 export function capitalOwedLine(book: { capitalUsd: string } | undefined, policyCapitalUsd: string, equityUsd: string | null = null): string | null {
   if (!book) return null

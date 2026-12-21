@@ -128,23 +128,26 @@ describe('changing capital', () => {
   it('keeps a 5% drawdown at 5% when capital is cut from 1000 to 500, and is not a loss for the day', async () => {
     const { userId, agentId } = await agentWith('u_cut', 'active', { cash: '950', peak: '1000', dayStart: '1000', day: yesterday(), lastEquity: '950' })
     expect(await saveAgentSettings(db, userId, agentId, settings('500'))).toBe('saved')
+    // The book holds $450 above the new capital and gives that back; the $50 it lost is realised (it is all cash) and written off.
     const cut = await bookRow(agentId)
-    expect(dec(cut.cashUsd).eq(450)).toBe(true)
-    expect(drawdown(cut, '450')).toBe('0.05')
+    expect(dec(cut.cashUsd).eq(500)).toBe(true)
+    expect(dec(cut.capitalUsd).eq(500)).toBe(true)
+    expect(drawdown(cut, '500')).toBe('0.05')
 
-    // The next day's first run opens at the equity after the change, so the $500 taken out is not a daily loss.
+    // The next day's first run opens at the equity after the change, so the $450 taken out is not a daily loss.
     const run = await runAgentTick(db, agentId, desk, 'scheduled')
     expect(run.outcome).toBe('ok')
     expect(await agentRow(agentId)).toMatchObject({ status: 'active', haltReason: null })
-    expect(dec((await bookRow(agentId)).dayStartEquityUsd).eq(450)).toBe(true)
+    expect(dec((await bookRow(agentId)).dayStartEquityUsd).eq(500)).toBe(true)
   })
 
   it('keeps the same day\'s loss where it was when capital is cut', async () => {
-    // 1% down on the day, inside the 2% limit. Taking $500 out must not turn that into a breach.
+    // 1% down on the day, inside the 2% limit. Taking the $490 it holds above $500 out must not turn that into a breach.
     const { userId, agentId } = await agentWith('u_cut_same_day', 'active', { cash: '990', peak: '1000', dayStart: '1000', day: today(), lastEquity: '990' })
     expect(await saveAgentSettings(db, userId, agentId, settings('500'))).toBe('saved')
     const cut = await bookRow(agentId)
-    expect(dec(cut.dayStartEquityUsd).minus(490).div(cut.dayStartEquityUsd).round(12).toFixed()).toBe('0.01')
+    expect(dec(cut.cashUsd).eq(500)).toBe(true)
+    expect(dec(cut.dayStartEquityUsd).minus(500).div(cut.dayStartEquityUsd).round(12).toFixed()).toBe('0.01')
     expect((await runAgentTick(db, agentId, desk, 'scheduled')).outcome).toBe('ok')
   })
 
@@ -199,6 +202,8 @@ describe('a plan downgraded below the capital', () => {
     await db.update(ledgers).set({ capitalUsd: '10000' }).where(eq(ledgers.agentId, agentId))
     await db.insert(ledgers).values({ agentId, ledger: 'live', cashUsd: liveCash, capitalUsd: '10000', peakEquityUsd: '10000', dayStartEquityUsd: '10000', dayStartDate: today() })
     await db.insert(positions).values({ agentId, ledger: 'live', productId: 'BTC-USD', qty: '0.1', costUsd: dec(10_000).minus(liveCash).toFixed() })
+    // Its last mark found it worth the $10,000 it is funded with.
+    await db.insert(equitySnapshots).values({ agentId, ledger: 'live', at: new Date(Date.now() - DAY), equityUsd: '10000', cashUsd: liveCash })
     return { userId, agentId }
   }
 
