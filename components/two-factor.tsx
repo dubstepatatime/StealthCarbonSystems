@@ -33,7 +33,7 @@ export function TwoFactorSetup() {
 
   if (!setup) {
     return (
-      <form className="sc-form" onSubmit={start}>
+      <form method="post" className="sc-form" onSubmit={start}>
         <div className="sc-field">
           <label htmlFor="tf-password">Confirm your password to begin</label>
           <input className="sc-input" id="tf-password" name="password" type="password" autoComplete="current-password" required />
@@ -44,7 +44,7 @@ export function TwoFactorSetup() {
     )
   }
   return (
-    <form className="sc-form" onSubmit={verify}>
+    <form method="post" className="sc-form" onSubmit={verify}>
       <p className="sc-body">Add this key to your authenticator app (choose "enter a setup key", time-based):</p>
       <p className="sc-fig">{setup.secret}</p>
       <p className="sc-body">Save these one-time backup codes somewhere safe. They are shown once.</p>

@@ -46,7 +46,7 @@ export function SignInForm({ initialMode }: { initialMode: 'sign-in' | 'create' 
   }
 
   return (
-    <form className="sc-form" onSubmit={submit} noValidate={false}>
+    <form method="post" className="sc-form" onSubmit={submit} noValidate={false}>
       <h1 className="sc-h2">{mode === 'create' ? 'Create your account' : mode === 'code' ? 'Enter your code' : 'Sign in'}</h1>
       {mode === 'code' ? (
         <div className="sc-field">
