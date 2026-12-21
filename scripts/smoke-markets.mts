@@ -1,6 +1,8 @@
 /**
  * Live smoke test for the market-data layer. Calls the real sources.
- * Run: pnpm tsx scripts/smoke-markets.ts
+ * Run: pnpm smoke:markets
+ * That is `tsx --conditions=react-server scripts/smoke-markets.mts`: the service
+ * imports 'server-only', which loads only under the react-server condition.
  */
 import { getDailyHistory, getMarketSnapshot } from '../lib/markets/service'
 import { fetchProductSpecs, fetchTopOfBook } from '../lib/markets/providers/coinbase'

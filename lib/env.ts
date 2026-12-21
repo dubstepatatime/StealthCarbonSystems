@@ -52,7 +52,12 @@ export const env = {
     if (!secretKey || !webhookSecret) return null
     return { secretKey, webhookSecret, prices: { pilot: opt('STRIPE_PRICE_PILOT'), desk: opt('STRIPE_PRICE_DESK') } }
   },
-  aiEnabled: () => Boolean(opt('AI_GATEWAY_API_KEY') || opt('VERCEL_OIDC_TOKEN')),
+  /**
+   * The AI analyst runs when the AI Gateway can authenticate: with AI_GATEWAY_API_KEY, or on
+   * Vercel, where the gateway client reads the deployment's OIDC token from the request at run
+   * time. A deployed function has no VERCEL_OIDC_TOKEN variable, so that is not tested here.
+   */
+  aiEnabled: () => Boolean(opt('AI_GATEWAY_API_KEY') || opt('VERCEL')),
   aiModel: () => opt('AI_MODEL') ?? 'anthropic/claude-sonnet-4.6',
   /** Operator kill switch. Any value other than "0"/"false" stops all trading. */
   tradingHalted(): boolean {

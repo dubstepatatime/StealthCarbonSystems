@@ -6,8 +6,10 @@ __v0_jsx-dev-runtime.ts
 .v0-trash/
 .vercel/
 
-# Environment variables
-.env*.local
+# Environment variables: real values never go in the repository; .env.example lists the names.
+.env
+.env.*
+!.env.example
 
 # Common ignores
 node_modules

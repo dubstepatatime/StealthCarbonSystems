@@ -16,7 +16,7 @@
     "test:watch": "vitest",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx scripts/migrate.ts",
-    "ds:build": "node scripts/build-design-system.mjs",
+    "smoke:markets": "tsx --conditions=react-server scripts/smoke-markets.mts",
     "check": "pnpm typecheck && pnpm test"
   },
   "dependencies": {

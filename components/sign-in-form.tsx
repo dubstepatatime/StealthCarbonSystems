@@ -2,6 +2,7 @@
 
 import { useState, type FormEvent } from 'react'
 import { authClient } from '@/lib/auth/client'
+import { SIGN_IN_MESSAGES, signInFailure } from '@/lib/auth/sign-in-messages'
 
 type Mode = 'sign-in' | 'create' | 'code'
 const MIN_PASSWORD = 12
@@ -22,19 +23,23 @@ export function SignInForm({ initialMode }: { initialMode: 'sign-in' | 'create' 
         const code = get('code').replace(/\s/g, '')
         // Six digits is an authenticator code; anything else is one of the saved backup codes.
         const { error } = /^\d{6}$/.test(code) ? await authClient.twoFactor.verifyTotp({ code }) : await authClient.twoFactor.verifyBackupCode({ code })
-        if (error) return setError('That code was not accepted.')
+        if (error) {
+          const failure = signInFailure('code', error)
+          // An expired or used-up prompt refuses every code; only a new sign-in gives a new one.
+          if (failure.restart) setMode('sign-in')
+          return setError(failure.message)
+        }
       } else if (mode === 'create') {
         const { error } = await authClient.signUp.email({ name: get('name'), email: get('email'), password: get('password') })
-        if (error) return setError(error.message ?? 'Could not create the account.')
+        if (error) return setError(signInFailure('create', error).message)
       } else {
         const { data, error } = await authClient.signIn.email({ email: get('email'), password: get('password') })
-        // One message for every failure, so the form does not reveal which emails have accounts.
-        if (error) return setError('Email or password is incorrect.')
+        if (error) return setError(signInFailure('sign-in', error).message)
         if ((data as { twoFactorRedirect?: boolean } | null)?.twoFactorRedirect) return setMode('code')
       }
       window.location.assign('/desk')
     } catch {
-      setError('Something went wrong. Try again.')
+      setError(SIGN_IN_MESSAGES.failed)
     } finally {
       setBusy(false)
     }
@@ -69,11 +74,9 @@ export function SignInForm({ initialMode }: { initialMode: 'sign-in' | 'create' 
       {error && <p className="sc-note sc-note--error" role="alert">{error}</p>}
       <div className="sc-inline">
         <button className="cds--btn cds--btn--primary" type="submit" disabled={busy}>{busy ? 'Working…' : mode === 'create' ? 'Create account' : mode === 'code' ? 'Verify' : 'Sign in'}</button>
-        {mode !== 'code' && (
-          <button className="cds--btn cds--btn--ghost" type="button" onClick={() => { setError(null); setMode(mode === 'create' ? 'sign-in' : 'create') }}>
-            {mode === 'create' ? 'I have an account' : 'Create an account'}
-          </button>
-        )}
+        <button className="cds--btn cds--btn--ghost" type="button" onClick={() => { setError(null); setMode(mode === 'sign-in' ? 'create' : 'sign-in') }}>
+          {mode === 'code' ? 'Back to sign in' : mode === 'create' ? 'I have an account' : 'Create an account'}
+        </button>
       </div>
       {mode === 'create' && <p className="sc-legal">You must be 18 or older and in the United States. New accounts start in paper trading. Automated trading can lose money.</p>}
     </form>
