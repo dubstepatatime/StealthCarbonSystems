@@ -175,7 +175,8 @@ const DESK_REBUILD_LOCK = 7_316_004_001
  * this one waited. The transaction-scoped advisory lock lets one instance
  * build at a time; the rest block on it, then find the stored report on the
  * re-read. The lock goes with the transaction, so a builder that dies cannot
- * leave it held.
+ * leave it held. tests/postgres/desk.test.ts checks this on a real Postgres
+ * server; the embedded test database runs transactions one at a time.
  */
 async function rebuild(db: Db, now: Date): Promise<StoredDesk> {
   return db.transaction(async (tx) => {

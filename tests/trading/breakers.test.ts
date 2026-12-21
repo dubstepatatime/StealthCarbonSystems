@@ -159,7 +159,7 @@ describe('changing capital', () => {
     expect(await agentRow(agentId)).toMatchObject({ haltReason: 'MAX_DRAWDOWN' })
   })
 
-  it('is refused only by the active book: an invested paper book does not block a live agent', async () => {
+  it('lets a live agent cut capital while the idle paper book is invested: that book gives up its cash and keeps its position', async () => {
     // The paper book bought $253 of BTC before the user went live; the live book is all cash.
     const { userId, agentId } = await agentWith('u_two_books', 'active', { cash: '747', peak: '1000', dayStart: '1000', day: today(), lastEquity: '1000' })
     await db.insert(positions).values({ agentId, ledger: 'paper', productId: 'BTC-USD', qty: '0.004', costUsd: '253' })

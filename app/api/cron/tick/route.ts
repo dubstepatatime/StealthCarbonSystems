@@ -10,8 +10,13 @@ export const maxDuration = 60
 
 /** Time for running agents, counted from when the desk report is ready (building it can take half a minute). */
 const RUN_BUDGET_MS = 40_000
-/** No new run starts this close to the platform's stop at maxDuration, so the one in flight can finish. */
-const RESERVE_MS = 15_000
+/**
+ * No new run starts this close to the platform's stop at maxDuration. That is room for a paper run or a live
+ * run's usual few requests, not a guarantee: a live run that meets slow responses can still be stopped by the
+ * platform. Its lease then expires after five minutes, and an order it sent stays unsettled until the next
+ * live run settles it with Coinbase.
+ */
+const RESERVE_MS = 20_000
 
 /** The scheduler entry point. Only the platform's cron, which holds CRON_SECRET, may call it. */
 export async function GET(request: Request) {

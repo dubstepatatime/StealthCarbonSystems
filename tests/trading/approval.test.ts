@@ -338,7 +338,7 @@ describe('an order whose outcome is unknown', () => {
     expect(run.summary).toMatchObject({ intents: 2, approved: 1, filled: 0, stopped: 'order_outcome_unknown' })
     const rows = await db.select().from(orders).where(eq(orders.agentId, agentId))
     expect(rows).toHaveLength(1)
-    expect(rows[0]).toMatchObject({ status: 'submitted', error: 'Request timed out' })
+    expect(rows[0]).toMatchObject({ status: 'submitted', error: 'Outcome unknown: Coinbase did not confirm this order. The next live run checks it with Coinbase before sending anything else.' }) // a fixed sentence, never the error's own text
   })
 
   it('keeps the exchange order id when the error that hides the outcome carries one', async () => {
@@ -348,6 +348,6 @@ describe('an order whose outcome is unknown', () => {
     await runAgentTick(db, agentId, desk({ 'BTC-USD': 1 }), 'scheduled')
     const rows = await db.select().from(orders).where(eq(orders.agentId, agentId))
     expect(rows).toHaveLength(1)
-    expect(rows[0]).toMatchObject({ status: 'submitted', exchangeOrderId: 'cb-order-77', error: 'Lost the connection after the order was accepted' })
+    expect(rows[0]).toMatchObject({ status: 'submitted', exchangeOrderId: 'cb-order-77', error: 'Outcome unknown: Coinbase did not confirm this order. The next live run checks it with Coinbase before sending anything else.' })
   })
 })

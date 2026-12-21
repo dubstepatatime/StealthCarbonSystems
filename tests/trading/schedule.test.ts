@@ -125,11 +125,11 @@ describe('cron tick', () => {
     const entered = Date.now()
     const response = await call()
 
-    expect(ran(await response.json())).toBe(4) // 35s, 38s, 41s and 44s after entry
+    expect(ran(await response.json())).toBe(2) // 35s and 38s after entry; none starts from 40s, 20s before the stop
     expect(Date.now() - entered).toBeLessThan(maxDuration * 1000)
     const after = await Promise.all(ids.map(load))
     expect(after.filter((a) => a.leaseUntil)).toEqual([]) // nobody is left locked out of "Run now"
-    expect(after.filter((a) => a.nextRunAt === null)).toHaveLength(2) // still due for the next cron
+    expect(after.filter((a) => a.nextRunAt === null)).toHaveLength(4) // still due for the next cron
   })
 
   it('keeps going past 25 agents while there is time', async () => {

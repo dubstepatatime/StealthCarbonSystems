@@ -303,6 +303,8 @@ async function markSending(db: Db, orderId: string, decision: RiskDecision): Pro
   await db.update(orders).set({ status: 'submitted', submittedAt: new Date(), baseSize: ticket.baseSize, limitPrice: ticket.limitPrice, notionalUsd: ticket.notionalUsd, riskChecks: decision.checks }).where(eq(orders.id, orderId))
 }
 
+const OUTCOME_UNKNOWN = 'Outcome unknown: Coinbase did not confirm this order. The next live run checks it with Coinbase before sending anything else.'
+
 /** Send an approved ticket that `markSending` has written down, and record the outcome. Returns the portfolio afterwards. */
 async function execute(db: Db, agent: Agent, ledger: Ledger, orderId: string, clientOrderId: string, decision: RiskDecision, broker: Broker, portfolio: AgentPortfolio): Promise<Sent> {
   const ticket = decision.ticket!
@@ -313,7 +315,8 @@ async function execute(db: Db, agent: Agent, ledger: Ledger, orderId: string, cl
     // Unknown outcome: leave it as submitted so reconciliation settles it; never resend under a new id.
     // If the exchange's id was learned before things went wrong, keep it: it is the handle for settling the order.
     const known = err instanceof OrderOutcomeUnknownError && err.exchangeOrderId ? { exchangeOrderId: err.exchangeOrderId } : {}
-    await db.update(orders).set({ error: err instanceof Error ? err.message.slice(0, 300) : 'Broker error', ...known }).where(eq(orders.id, orderId))
+    // A fixed sentence: the desk shows this, and the error's own text can carry parts of Coinbase's answer.
+    await db.update(orders).set({ error: OUTCOME_UNKNOWN, ...known }).where(eq(orders.id, orderId))
     return { portfolio, status: 'submitted' }
   }
   return record(db, agent, ledger, { id: orderId, productId: ticket.productId, side: ticket.side }, result, portfolio)

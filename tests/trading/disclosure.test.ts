@@ -1,5 +1,5 @@
 /**
- * auth-web-04: an acknowledgement of an older risk disclosure counts as none. The agent does not trade live on it,
+ * auth-web-04: an acknowledgement of an older risk disclosure counts as none. The agent does not buy live on it,
  * a settings save keeps it as recorded instead of re-stamping it, and only a new tick records the current version.
  */
 import { eq } from 'drizzle-orm'

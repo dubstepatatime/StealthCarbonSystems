@@ -32,7 +32,7 @@ runs the type check and the test suite.
 4. **Risk engine** — approves, shrinks or rejects each order. `lib/trading/risk.ts`
 5. **Broker** — paper (simulated fills on real quotes) or Coinbase (limit immediate-or-cancel). `lib/trading/engine.ts`
 
-The agent keeps its own book, so it never spends more than the capital it was given and never sells an asset it did not buy.
+The agent keeps its own book, so it never trades live with more than the capital it was given and never sells an asset it did not buy.
 
 ## Deploy
 
@@ -41,6 +41,6 @@ Set the variables in `.env.example`, run `pnpm db:migrate` against the database 
 Before taking real customers:
 
 - **Coinbase approval.** Coinbase currently limits OAuth client creation to approved partners. Live trading for other people's accounts cannot start until Coinbase approves the app.
-- **Check the live path on a real account.** With a small balance: place an order through the desk, then confirm that an order left unsettled is found again by Coinbase's order list (which orders it returns by default, and which portfolios an OAuth token sees), and that relinking the same Coinbase account keeps the new link working after the old grant is revoked.
+- **Check the live path on a real account.** With a small balance: place an order through the desk, then confirm that an order left unsettled is found again by Coinbase's order list (which orders it returns by default, and which portfolios an OAuth token sees), that unlinking actually ends the app's access (Coinbase answers a revoke request the same way whether or not it worked, so check its connected-apps settings), and that relinking the same Coinbase account keeps the new link working after the app asks Coinbase to revoke the old one.
 - **Licensed market data.** The Yahoo endpoint is unofficial and has no terms for commercial use. Replace it with a licensed feed.
 - **Legal review.** Running trades in customers' accounts for a fee raises adviser, commodity and state licensing questions. Take them to a lawyer before launch.

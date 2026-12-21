@@ -216,7 +216,8 @@ describe('an order whose outcome is unknown', () => {
     const run = await runAgentTick(db, agentId, desk({ 'BTC-USD': 1 }), 'scheduled')
     expect(run.summary).toMatchObject({ stopped: 'order_outcome_unknown' })
     const [unknown] = await ordersOf(agentId)
-    expect(unknown).toMatchObject({ status: 'submitted', exchangeOrderId: null, error: 'The operation was aborted due to timeout', completedAt: null })
+    // A fixed sentence, never the error's own text, which can carry parts of Coinbase's answer.
+    expect(unknown).toMatchObject({ status: 'submitted', exchangeOrderId: null, error: 'Outcome unknown: Coinbase did not confirm this order. The next live run checks it with Coinbase before sending anything else.', completedAt: null })
   })
 
   it.each([429, 500, 503, 404])('is thrown as unknown, never reported as failed, when the create request gets %i', async (status) => {
