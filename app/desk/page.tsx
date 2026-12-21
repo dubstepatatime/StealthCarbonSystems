@@ -10,7 +10,7 @@ import { env } from '@/lib/env'
 import { CARET, direction, formatDateTime, formatPrice, formatUsd } from '@/lib/format'
 import { getMarketSnapshot } from '@/lib/markets/service'
 import { getDeskReport } from '@/lib/trading/desk'
-import { analystLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
+import { analystLine, capitalOwedLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
 import { isRiskAcknowledged } from '@/lib/trading/disclosure'
 import { ensureAgent, loadPortfolio, platformHalted, type DecisionCode } from '@/lib/trading/engine'
 import { capitalLimitUsd, RISK_PROFILES } from '@/lib/trading/limits'
@@ -54,7 +54,7 @@ const MESSAGES: Record<string, Message> = {
   saved: ['Settings saved.', 'ok'], paused: ['Agent paused. No new orders will be placed.', 'ok'], resumed: ['Agent resumed.', 'ok'],
   linked: ['Coinbase linked.', 'ok'], unlinked: ['Coinbase unlinked and tokens deleted.', 'ok'], '2fa-on': ['Two-factor authentication is on.', 'ok'],
   busy: ['The agent is busy with a run. Try again in a moment.', 'error'], invalid: ['That input was not valid.', 'error'], slow: ['Too many requests. Wait a minute and try again.', 'error'],
-  capital: ['That capital amount is outside what your plan allows.', 'error'], 'capital-in-use': ['The live book holds too little cash to trade live at this capital, so reduce its positions or choose a higher capital.', 'error'],
+  capital: ['That capital amount is outside what your plan allows.', 'error'],
   reauth: ['For this change, sign out and sign in again first.', 'error'], 'need-plan': ['Live trading needs a Pilot or Desk subscription.', 'error'], 'need-link': ['Live trading needs a Coinbase link with trade permission.', 'error'],
   'need-2fa': ['Turn on two-factor authentication before trading live.', 'error'], 'need-ack': ['Tick the risk acknowledgement to trade live.', 'error'], 'not-active': ['Resume the agent before running it.', 'error'],
   'no-data': ['Market data is unavailable right now.', 'error'], 'coinbase-off': ['Coinbase linking is not configured on this deployment yet.', 'error'],
@@ -79,13 +79,15 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
   const pending = await waitingProposals(db, user.id, agent.id)
   // A decision names its order so the reason stored on it can be shown. The id only selects one of this user's own rows; nothing from the query string is displayed.
   const decidedId = z.string().uuid().safeParse(params.order)
-  const [[sub], link, halted, portfolio, [opened], snapshot, desk, recent, activity, lastRun, decided] = await Promise.all([
+  const [[sub], link, halted, portfolio, [opened], [unsettled], snapshot, desk, recent, activity, lastRun, decided] = await Promise.all([
     db.select().from(subscriptions).where(eq(subscriptions.userId, user.id)),
     getConnectionView(db, user.id),
     platformHalted(db),
     loadPortfolio(db, agent.id, ledger),
     // A live book has no row until its first run; the desk then shows the capital it will open with.
-    db.select({ ledger: ledgers.ledger }).from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, ledger))),
+    db.select({ capitalUsd: ledgers.capitalUsd }).from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, ledger))),
+    // A live order whose outcome is not settled yet holds back every new live order, sells included.
+    db.select({ id: orders.id }).from(orders).where(and(eq(orders.agentId, agent.id), eq(orders.ledger, 'live'), eq(orders.status, 'submitted'))).limit(1),
     getMarketSnapshot().catch(() => null),
     getDeskReport(db).catch(() => null),
     db.select().from(orders).where(and(eq(orders.userId, user.id), eq(orders.agentId, agent.id))).orderBy(desc(orders.createdAt)).limit(12),
@@ -97,7 +99,8 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
   const plan = effectivePlan(sub)
   const prices = new Map([...(snapshot?.segments.crypto ?? []), ...(snapshot?.segments.metals ?? [])].map((q) => [q.symbol, q.price]))
   const book = deskBook({ opened: Boolean(opened), portfolio, capitalUsd: agent.policy.capitalUsd, prices })
-  const notice = planNotice(agent, sub, { link, platformHalted: halted })
+  const notice = planNotice(agent, sub, { link, platformHalted: halted, unsettledLiveOrder: Boolean(unsettled) })
+  const owed = capitalOwedLine(opened, agent.policy.capitalUsd)
   const liveReady = plan.liveTrading && link.canTrade && user.twoFactorEnabled
   const linkState = linkStatus(link)
   // What the report was built without, and whether the AI analyst took part: fixed sentences, never the stored reason.
@@ -118,6 +121,7 @@ export default async function DeskPage({ searchParams }: { searchParams: Promise
           </div>
           {agent.status === 'halted' && <p className="sc-note sc-note--error">{HALT_MESSAGES[agent.haltReason as HaltReason] ?? 'The agent is halted.'}</p>}
           {notice && <p className="sc-note sc-note--warning">{notice}</p>}
+          {owed && <p className="sc-note sc-note--warning">{owed}</p>}
           {message && <p className={`sc-note sc-note--${message[1]}`} role="status">{message[0]}{decidedWhy ? ` ${decidedWhy}` : ''}</p>}
           {lastRun && <p className="sc-hero__run">{lastRunLine(lastRun)}</p>}
           <div className="sc-actions">

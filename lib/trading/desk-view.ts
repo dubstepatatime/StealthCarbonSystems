@@ -57,13 +57,14 @@ export function deskBook(input: { opened: boolean; portfolio: AgentPortfolio; ca
  * agent's capital against the plan's limit), so the desk says what the next run will do.
  *
  * It says the agent can still sell only when a live sell would pass the gates the plan does not touch,
- * checked in the engine's order: platform trading on, the agent active, and a Coinbase link that is not
- * waiting to be renewed and carries the trade permission (the engine's brokerConnected and brokerCanTrade).
+ * checked in the engine's order: platform trading on, the agent active, a Coinbase link that is not
+ * waiting to be renewed and carries the trade permission (the engine's brokerConnected and brokerCanTrade),
+ * and no earlier live order still unsettled (the engine sends nothing new, sells included, until it is).
  */
 export function planNotice(
   agent: { mode: AgentMode; status: AgentStatus; policy: { capitalUsd: string } },
   sub: { plan: PlanId; status: string } | null | undefined,
-  sell: { link: Pick<ConnectionView, 'linked' | 'needsReauth' | 'canTrade'>; platformHalted: boolean },
+  sell: SellGates,
 ): string | null {
   if (agent.mode === 'paper') return null
   const plan = effectivePlan(sub)
@@ -73,12 +74,31 @@ export function planNotice(
   return `${blocked} ${sellLine(agent.status, sell)} ${toBuyAgain} You can also switch to paper, which stops live trading.`
 }
 
-function sellLine(status: AgentStatus, { link, platformHalted }: { link: Pick<ConnectionView, 'linked' | 'needsReauth' | 'canTrade'>; platformHalted: boolean }): string {
+/** What a live sell needs besides an active agent. `unsettledLiveOrder`: a live order is still `submitted`. */
+interface SellGates {
+  link: Pick<ConnectionView, 'linked' | 'needsReauth' | 'canTrade'>
+  platformHalted: boolean
+  unsettledLiveOrder: boolean
+}
+
+function sellLine(status: AgentStatus, { link, platformHalted, unsettledLiveOrder }: SellGates): string {
   if (platformHalted) return 'The agent cannot sell while trading is stopped platform-wide.'
   if (status === 'paused') return 'The agent cannot sell while it is paused.'
   if (status !== 'active') return 'The agent cannot sell while it is halted.'
   if (!link.linked || link.needsReauth || !link.canTrade) return 'The agent cannot sell until Coinbase is linked again.'
+  if (unsettledLiveOrder) return 'The agent cannot sell until an earlier order is settled.'
   return 'The agent can still sell what it holds.'
+}
+
+/**
+ * The warning for a book funded with more than the agent's capital: a cut its cash could not pay when it was
+ * saved. Null when it holds the capital or less, or has no row yet (it opens at the capital).
+ */
+export function capitalOwedLine(book: { capitalUsd: string } | undefined, policyCapitalUsd: string): string | null {
+  if (!book) return null
+  const owed = dec(book.capitalUsd).minus(policyCapitalUsd)
+  if (!owed.gt(0)) return null
+  return `This book holds ${formatUsd(owed.round(2, 3).toFixed(2))} more than the capital you set. The agent buys nothing until its sales have returned it.`
 }
 
 const MODES: { value: AgentMode; label: string }[] = [

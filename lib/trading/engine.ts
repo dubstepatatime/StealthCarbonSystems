@@ -22,14 +22,16 @@ import { OrderOutcomeUnknownError, type Broker, type PlaceOrderResult } from './
 import type { DeskReport } from './desk'
 import { isRiskAcknowledged } from './disclosure'
 import { defaultPolicy, proposalExpiresAt } from './limits'
-import { dec, maxBig, toDecimalString, usd, ZERO, type Big } from './money'
+import { dec, maxBig, minBig, toDecimalString, usd, ZERO, type Big } from './money'
 import { createPaperBroker } from './paper-broker'
 import { applyFill, LedgerError } from './portfolio'
 import { checkHalts, evaluateIntent, HALT_MESSAGES, type RiskContext } from './risk'
-import type { AgentPortfolio, Ledger, OrderStatus, RiskDecision, Side, TradeIntent } from './types'
+import type { AgentPortfolio, Ledger, OrderStatus, RiskCheckCode, RiskDecision, Side, TradeIntent } from './types'
 
 type Agent = typeof agents.$inferSelect
 const utcDay = (d: Date) => d.toISOString().slice(0, 10)
+/** How much more capital a book holds than the agent is set to, or zero. */
+const capitalOwed = (bookCapitalUsd: string, policyCapitalUsd: string) => maxBig(dec(bookCapitalUsd).minus(policyCapitalUsd), ZERO)
 
 export async function platformHalted(db: Db): Promise<boolean> {
   if (env.tradingHalted()) return true
@@ -115,6 +117,7 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
     if (open) return { error: 'An earlier order is still unsettled. No new orders until it is resolved.' }
   }
   const portfolio = await loadPortfolio(db, agent.id, ledger)
+  const [funded] = await db.select({ capitalUsd: ledgers.capitalUsd }).from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, ledger)))
   const ids = [...new Set([...agent.policy.universe, ...Object.keys(portfolio.positions)])]
   const [products, quotes, feeRate, exchangeAvailable] = await Promise.all([broker.getProducts(ids), broker.getTopOfBook(ids), broker.getFeeRate(), broker.getAvailable?.(ids)])
   const mids: Record<string, Big | undefined> = Object.fromEntries(Object.entries(quotes).map(([id, q]) => [id, q.bid.plus(q.ask).div(2)]))
@@ -146,6 +149,8 @@ async function prepare(db: Db, agent: Agent, ledger: Ledger, signalAsOf: Date, n
     live: { subscriptionActive: plan.liveTrading, capitalWithinPlan: dec(agent.policy.capitalUsd).lte(plan.maxCapitalUsd), brokerConnected: link.linked && !link.needsReauth, brokerCanTrade: link.canTrade, twoFactorEnabled: Boolean(owner?.twoFactorEnabled), riskAcknowledged: isRiskAcknowledged(agent) },
     policy: agent.policy,
     portfolio,
+    // What the book owes before its mark settles any of it; the mark replaces it with what is still owed.
+    capitalOwedUsd: funded ? capitalOwed(funded.capitalUsd, agent.policy.capitalUsd) : ZERO,
     equityUsd: valuation.equityUsd,
     positionValues: valuation.values,
     quotes,
@@ -170,8 +175,14 @@ type Book = typeof ledgers.$inferSelect
  *
  * A book whose owner resumed it after a halt starts over instead: peak and day start both become the
  * equity found now, so the loss the owner has already reviewed does not stop the agent again.
+ *
+ * A book that holds more capital than the agent is set to (a cut its cash could not pay when it was saved)
+ * then pays what its cash allows: cash and capital_usd both fall by min(cash, owed). That is a capital change,
+ * not a loss, so peak and day start are scaled by the same factor as the equity, as a save scales them, and
+ * the breakers neither trip on it nor lose sight of a drawdown. The equity and cash returned, and recorded,
+ * are those after the payment; the run goes on with them.
  */
-async function markBook(db: Db, agent: Agent, book: Book, equity: Big, cash: Big, now: Date): Promise<{ dayStartEquityUsd: Big; peakEquityUsd: Big }> {
+async function markBook(db: Db, agent: Agent, book: Book, equity: Big, cashFound: Big, now: Date): Promise<Marked> {
   const today = utcDay(now)
   const mine = and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, book.ledger))
   let dayStartEquityUsd = dec(book.dayStartEquityUsd)
@@ -198,9 +209,39 @@ async function markBook(db: Db, agent: Agent, book: Book, equity: Big, cash: Big
       .limit(1)
     dayStartEquityUsd = last ? dec(last.equityUsd) : equity
   }
-  await db.update(ledgers).set({ dayStartDate: today, dayStartEquityUsd: toDecimalString(dayStartEquityUsd), peakEquityUsd: toDecimalString(peakEquityUsd), rebaseBreakers: false }).where(mine)
-  await db.insert(equitySnapshots).values({ agentId: agent.id, ledger: book.ledger, at: now, equityUsd: toDecimalString(equity), cashUsd: toDecimalString(cash) })
-  return { dayStartEquityUsd, peakEquityUsd }
+  const owed = capitalOwed(book.capitalUsd, agent.policy.capitalUsd)
+  const paid = minBig(maxBig(cashFound, ZERO), owed)
+  const cash = cashFound.minus(paid)
+  let equityUsd = equity
+  let settled: Partial<typeof ledgers.$inferInsert> = {}
+  if (paid.gt(0)) {
+    // The cash is part of the equity, so the equity is above zero whenever something is paid.
+    equityUsd = equity.minus(paid)
+    const scale = (baseline: Big) => baseline.times(equityUsd).div(equity).round(18)
+    dayStartEquityUsd = scale(dayStartEquityUsd)
+    peakEquityUsd = scale(peakEquityUsd)
+    settled = { cashUsd: toDecimalString(cash), capitalUsd: toDecimalString(dec(book.capitalUsd).minus(paid)) }
+  }
+  await db.update(ledgers).set({ dayStartDate: today, dayStartEquityUsd: toDecimalString(dayStartEquityUsd), peakEquityUsd: toDecimalString(peakEquityUsd), rebaseBreakers: false, ...settled }).where(mine)
+  await db.insert(equitySnapshots).values({ agentId: agent.id, ledger: book.ledger, at: now, equityUsd: toDecimalString(equityUsd), cashUsd: toDecimalString(cash) })
+  return { dayStartEquityUsd, peakEquityUsd, equityUsd, cashUsd: cash, capitalOwedUsd: owed.minus(paid) }
+}
+
+/** A book after its mark: the breakers' baselines, and the equity, cash and capital still owed once the mark settled what it could. */
+interface Marked {
+  dayStartEquityUsd: Big
+  peakEquityUsd: Big
+  equityUsd: Big
+  cashUsd: Big
+  capitalOwedUsd: Big
+}
+
+/** Carry a mark into the run's context: the cash and equity after what it settled, and what is still owed. */
+function afterMark(prepared: Prepared, marked: Marked): void {
+  prepared.portfolio = { ...prepared.portfolio, cashUsd: marked.cashUsd }
+  prepared.ctx.portfolio = prepared.portfolio
+  prepared.ctx.equityUsd = marked.equityUsd
+  prepared.ctx.capitalOwedUsd = marked.capitalOwedUsd
 }
 
 /** What became of an order that was sent, and the book afterwards. */
@@ -322,6 +363,9 @@ async function execute(db: Db, agent: Agent, ledger: Ledger, orderId: string, cl
   return record(db, agent, ledger, { id: orderId, productId: ticket.productId, side: ticket.side }, result, portfolio)
 }
 
+/** The checks that turn buying off for a whole run while sells go on: said once per run, not once per order. */
+const BUYING_OFF: ReadonlySet<RiskCheckCode> = new Set(['LIVE_ENTITLEMENT', 'CAPITAL_OWED'])
+
 export interface TickResult {
   outcome: 'ok' | 'no_trades' | 'skipped' | 'halted' | 'error'
   summary: AgentRunSummary
@@ -372,12 +416,13 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
     const prepared = await prepare(db, agent, ledger, signalAsOf, now)
     if ('error' in prepared) return finish({ outcome: 'skipped', summary: { note: prepared.error } })
     const { ctx, broker, mids, cadenceMinutes } = prepared
-    let portfolio = prepared.portfolio
-    const equity = ctx.equityUsd
 
-    // Roll the day, track the peak, then test the circuit breakers.
-    const baselines = await markBook(db, agent, book, equity, portfolio.cashUsd, now)
-    const halt = checkHalts({ equityUsd: equity, ...baselines, policy: agent.policy })
+    // Roll the day, track the peak, settle what the book owes as far as its cash allows, then test the circuit breakers.
+    const marked = await markBook(db, agent, book, ctx.equityUsd, prepared.portfolio.cashUsd, now)
+    afterMark(prepared, marked)
+    let portfolio = prepared.portfolio
+    const equity = marked.equityUsd
+    const halt = checkHalts({ equityUsd: equity, dayStartEquityUsd: marked.dayStartEquityUsd, peakEquityUsd: marked.peakEquityUsd, policy: agent.policy })
     if (halt) {
       await db.update(agents).set({ status: 'halted', haltReason: halt }).where(eq(agents.id, agentId))
       await audit(db, { userId: agent.userId, actor: 'agent', action: 'agent.halted', targetType: 'agent', targetId: agentId, summary: HALT_MESSAGES[halt], metadata: { equityUsd: usd(equity) } })
@@ -388,7 +433,7 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
     const targets = targetWeights({ convictions, regime: desk.report.regime, policy: agent.policy, currentWeights: valuePortfolio(portfolio, mids).weights })
     const intents = planRebalance({ targets, portfolio, mids, policy: agent.policy })
     const runId = crypto.randomUUID()
-    /** Buys this run that the plan does not cover, and the reason the risk engine gave. */
+    /** Buys this run refused because the plan does not cover them or the book owes capital back, and the reason the risk engine gave. */
     let uncoveredBuys = 0
     let buyingOff: string | undefined
     /** Set once this run has closed the proposals an earlier run left open. */
@@ -432,7 +477,7 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
         .returning({ id: orders.id })
       if (!decision.approved) {
         rejected++
-        const uncovered = decision.checks.find((c) => c.code === 'LIVE_ENTITLEMENT' && c.outcome === 'fail')
+        const uncovered = decision.checks.find((c) => BUYING_OFF.has(c.code) && c.outcome === 'fail')
         if (uncovered) {
           uncoveredBuys++
           buyingOff = uncovered.message
@@ -474,7 +519,7 @@ export async function runAgentTick(db: Db, agentId: string, desk: { id: string; 
     if (buyingOff) {
       // One entry for the run, not one per order: every buy was refused for the same reason. Rejected orders alone would leave the owner guessing why the agent stopped buying.
       const told = `${buyingOff} ${uncoveredBuys === 1 ? '1 buy was' : `${uncoveredBuys} buys were`} not placed on this run. The agent can still sell what it holds.`
-      await audit(db, { userId: agent.userId, actor: 'agent', action: 'agent.buying.off', targetType: 'agent', targetId: agentId, summary: told, metadata: { ledger, runId, rejectedBuys: uncoveredBuys, subscriptionActive: ctx.live.subscriptionActive, capitalWithinPlan: ctx.live.capitalWithinPlan, capitalUsd: agent.policy.capitalUsd } })
+      await audit(db, { userId: agent.userId, actor: 'agent', action: 'agent.buying.off', targetType: 'agent', targetId: agentId, summary: told, metadata: { ledger, runId, rejectedBuys: uncoveredBuys, subscriptionActive: ctx.live.subscriptionActive, capitalWithinPlan: ctx.live.capitalWithinPlan, capitalUsd: agent.policy.capitalUsd, capitalOwedUsd: usd(ctx.capitalOwedUsd) } })
       notes.push(told)
     }
     return finish({ outcome: intents.length ? 'ok' : 'no_trades', summary: { regime: desk.report.regime, equityUsd: usd(equity), targets, intents: intents.length, approved, rejected, filled, ...(proposed > 0 && { proposed }), ...(stopped && { stopped }), ...(notes.length > 0 && { note: notes.join(' ') }) } })
@@ -540,7 +585,9 @@ export async function decideOrder(db: Db, userId: string, orderId: string, appro
     // Circuit breakers apply to approvals too: losses since the proposal may have crossed a limit.
     const [book] = await db.select().from(ledgers).where(and(eq(ledgers.agentId, agent.id), eq(ledgers.ledger, order.ledger)))
     // The book is marked exactly as a run marks it, so an approval sees the same day start and the same rebase after a resume.
-    const halt = book ? checkHalts({ equityUsd: prepared.ctx.equityUsd, ...(await markBook(db, agent, book, prepared.ctx.equityUsd, prepared.portfolio.cashUsd, now)), policy: agent.policy }) : null
+    const marked = book ? await markBook(db, agent, book, prepared.ctx.equityUsd, prepared.portfolio.cashUsd, now) : null
+    if (marked) afterMark(prepared, marked)
+    const halt = marked ? checkHalts({ equityUsd: marked.equityUsd, dayStartEquityUsd: marked.dayStartEquityUsd, peakEquityUsd: marked.peakEquityUsd, policy: agent.policy }) : null
     if (halt && order.side === 'BUY') {
       await db.update(agents).set({ status: 'halted', haltReason: halt }).where(eq(agents.id, agent.id))
       await audit(db, { userId, actor: 'agent', action: 'agent.halted', targetType: 'agent', targetId: agent.id, summary: HALT_MESSAGES[halt] })

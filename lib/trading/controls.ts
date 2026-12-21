@@ -57,7 +57,7 @@ export interface SettingsChange {
  * `capital`: outside the limit for the plan and the mode saved. `invalid`: any other policy error.
  * `need-ack`: a live mode, without an acknowledgement of the current disclosure on record or given now.
  */
-export type SettingsOutcome = 'saved' | 'busy' | 'capital-in-use' | 'capital' | 'invalid' | 'need-ack'
+export type SettingsOutcome = 'saved' | 'busy' | 'capital' | 'invalid' | 'need-ack'
 
 /**
  * Save the agent's settings. Each book records the capital it is funded with, and every save moves each
@@ -68,10 +68,11 @@ export type SettingsOutcome = 'saved' | 'busy' | 'capital-in-use' | 'capital' | 
  * above a downgraded plan's live limit can still switch to paper, or lower capital, instead of having every
  * save refused.
  *
- * Only the live book, when a live mode is saved, can refuse it: real money may not be left managing more
- * than the capital, so a save that would take out more cash than the live book holds changes nothing.
- * Every other book takes what it can and stops at zero cash, and keeps the rest of its funding on record.
- * Paper is simulated, so a switch to paper is never refused.
+ * No book refuses a save. Each one, live or paper, in any mode, takes what it can and stops at zero cash, and
+ * keeps the rest of its funding on record; a raise is always added in full, so afterwards no book is funded
+ * with less than the capital. A book funded with more owes the difference: it buys nothing until each mark
+ * has paid it back from the cash its sales raise (see the engine's markBook), and it can always sell. So an
+ * owner can always save a capital the plan allows, and the agent can always manage what the book holds.
  *
  * A capital change is not a profit or a loss. Each book's peak and day-start equity are scaled by the
  * same factor as its equity, which keeps the drawdown and the day's loss exactly where they were, and
@@ -102,13 +103,10 @@ export async function saveAgentSettings(db: Db, userId: string, agentId: string,
       if (change.mode !== 'paper' && !acknowledged && !taken) return 'need-ack'
       const capital = dec(policy.capitalUsd)
       const books = await tx.select().from(ledgers).where(eq(ledgers.agentId, agentId))
-      // The live book, saved in a live mode, takes the change in full or not at all.
-      const strict = (b: (typeof books)[number]) => change.mode !== 'paper' && b.ledger === 'live'
-      if (books.some((b) => strict(b) && dec(b.cashUsd).plus(capital.minus(b.capitalUsd)).lt(0))) return 'capital-in-use'
       for (const b of books) {
         const cash = dec(b.cashUsd)
         const delta = capital.minus(b.capitalUsd)
-        const applied = strict(b) ? delta : maxBig(delta, cash.neg())
+        const applied = maxBig(delta, cash.neg())
         if (applied.eq(0)) continue
         const [last] = await tx
           .select({ equityUsd: equitySnapshots.equityUsd })

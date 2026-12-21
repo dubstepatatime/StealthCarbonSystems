@@ -57,6 +57,7 @@ export function context(over: Partial<RiskContext> & { policyOver?: Partial<Risk
     positionValues,
     quotes,
     products: { 'BTC-USD': BTC, 'ETH-USD': ETH },
+    capitalOwedUsd: ZERO,
     today: { buyCount: 0, buyTurnoverUsd: ZERO },
     lastBuyAt: {},
     signalAsOf: new Date(NOW.getTime() - 30 * 60_000),

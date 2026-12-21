@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { PLATFORM_LIMITS } from '@/lib/trading/limits'
 import { dec } from '@/lib/trading/money'
-import { checkHalts, evaluateIntent } from '@/lib/trading/risk'
+import { CAPITAL_OWED_MESSAGE, checkHalts, evaluateIntent } from '@/lib/trading/risk'
 import { adjustedCodes, buy, context, failedCodes, NOW, portfolio, quote, sell } from './helpers'
 
 const LIVE_OK = { subscriptionActive: true, capitalWithinPlan: true, brokerConnected: true, brokerCanTrade: true, twoFactorEnabled: true, riskAcknowledged: true }
@@ -308,6 +308,31 @@ describe('evaluateIntent — what the plan covers', () => {
   it('names both what is missing and what the plan does not cover on a buy', () => {
     const d = evaluateIntent(buy(500), holding({ ...LIVE_OK, subscriptionActive: false, twoFactorEnabled: false }))
     expect(failedCodes(d.checks)).toEqual(['LIVE_PREREQUISITES', 'LIVE_ENTITLEMENT'])
+  })
+})
+
+describe('evaluateIntent — a book that holds more capital than the agent is set to', () => {
+  const owing = (over: Parameters<typeof context>[0] = {}) =>
+    context({ capitalOwedUsd: dec('0.01'), portfolio: portfolio(7_600, { 'BTC-USD': { qty: 0.04, cost: 2_400 } }), ...over })
+  const live = { ledger: 'live' as const, mode: 'auto' as const, live: LIVE_OK, exchangeAvailable: { usd: dec(10_000), base: { 'BTC-USD': dec('0.04') } } }
+
+  it('refuses every buy with one fixed message, on the paper book and on the live one', () => {
+    for (const c of [owing(), owing(live)]) {
+      const d = evaluateIntent(buy(500), c)
+      expect(d.approved).toBe(false)
+      expect(d.checks.filter((x) => x.outcome === 'fail')).toEqual([{ code: 'CAPITAL_OWED', outcome: 'fail', message: CAPITAL_OWED_MESSAGE }])
+    }
+  })
+
+  it('lets it sell', () => {
+    for (const c of [owing(), owing(live)]) {
+      expect(evaluateIntent(sell(500), c).approved).toBe(true)
+      expect(evaluateIntent(sell(1, 'BTC-USD', true), c).approved).toBe(true)
+    }
+  })
+
+  it('buys again once nothing is owed', () => {
+    expect(evaluateIntent(buy(500), owing({ capitalOwedUsd: dec(0) })).approved).toBe(true)
   })
 })
 

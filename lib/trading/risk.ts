@@ -12,10 +12,11 @@
  *     whether what is left is still worth sending.
  *
  * Orders that reduce risk (sells) are never blocked by counters meant to stop
- * over-trading, by what the subscription covers, nor by the two-factor and
- * risk-acknowledgement prerequisites: a daily cap, a lapsed payment, a
- * downgrade or a new disclosure must not trap someone in a position. A live
- * sell still needs the Coinbase link with trade permission.
+ * over-trading, by what the subscription covers, by capital the book still
+ * owes back, nor by the two-factor and risk-acknowledgement prerequisites: a
+ * daily cap, a lapsed payment, a downgrade, a cut in capital or a new
+ * disclosure must not trap someone in a position. A live sell still needs the
+ * Coinbase link with trade permission.
  */
 import { PLATFORM_LIMITS, TRADABLE_PRODUCTS } from './limits'
 import { bpsOf, ceilTo, dec, floorTo, formatTo, maxBig, minBig, pctOf, toDecimalString, usd, ZERO, type Big } from './money'
@@ -46,6 +47,11 @@ export interface RiskContext {
   live: LivePrerequisites
   policy: RiskPolicy
   portfolio: AgentPortfolio
+  /**
+   * How much more capital the book holds than the agent is set to (its capital_usd above the policy capital, after
+   * the mark has settled what the cash allows), or zero. While it is above zero the book buys nothing; it sells.
+   */
+  capitalOwedUsd: Big
   /** Portfolio marked at mid prices. */
   equityUsd: Big
   positionValues: Record<string, Big | undefined>
@@ -106,6 +112,9 @@ export function buyingBlockedBy(live: Pick<LivePrerequisites, 'subscriptionActiv
   return null
 }
 
+/** Why a book that holds more capital than the agent is set to buys nothing. */
+export const CAPITAL_OWED_MESSAGE = 'Buying is off: this book holds more capital than you set, and the agent buys nothing until its sales have returned the difference.'
+
 export function evaluateIntent(intent: TradeIntent, ctx: RiskContext): RiskDecision {
   const checks: RiskCheck[] = []
   let failed = false
@@ -156,6 +165,15 @@ export function evaluateIntent(intent: TradeIntent, ctx: RiskContext): RiskDecis
     // A live-mode agent must never be evaluated against the paper book, or the reverse.
     fail('LIVE_PREREQUISITES', 'Ledger and mode disagree.')
     return reject()
+  }
+
+  // A cut in capital the book could not pay from its cash is returned from its sales, so until then it takes on nothing new.
+  if (isBuy) {
+    if (ctx.capitalOwedUsd.gt(0)) {
+      fail('CAPITAL_OWED', CAPITAL_OWED_MESSAGE)
+      return reject()
+    }
+    pass('CAPITAL_OWED', 'The book holds no more capital than the agent is set to.')
   }
 
   if (typeof intent.notionalUsd?.gt !== 'function' || !intent.notionalUsd.gt(0)) {

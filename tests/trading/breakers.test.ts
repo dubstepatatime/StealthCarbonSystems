@@ -215,11 +215,14 @@ describe('a plan downgraded below the capital', () => {
     expect(dec((await bookRow(agentId, 'paper')).cashUsd).eq(10000)).toBe(true)
   })
 
-  it('lets the owner lower capital to the live limit once the live book has the cash for it', async () => {
-    // $8,000 of the $10,000 is still invested: the live book cannot give $7,500 back.
+  it('lets the owner lower capital to the live limit, and the live book gives back what its cash allows', async () => {
+    // $8,000 of the $10,000 is still invested: the live book gives its $2,000 of cash back now and owes the other $5,500.
     const invested = await downgraded('u_down_invested', '2000')
-    expect(await saveAgentSettings(db, invested.userId, invested.agentId, settings('2500', 'auto', PLANS.pilot))).toBe('capital-in-use')
-    expect((await agentRow(invested.agentId)).policy.capitalUsd).toBe('10000')
+    expect(await saveAgentSettings(db, invested.userId, invested.agentId, settings('2500', 'auto', PLANS.pilot))).toBe('saved')
+    expect(await agentRow(invested.agentId)).toMatchObject({ mode: 'auto', policy: { capitalUsd: '2500' } })
+    const owing = await bookRow(invested.agentId, 'live')
+    expect(dec(owing.cashUsd).eq(0)).toBe(true)
+    expect(dec(owing.capitalUsd).eq(8000)).toBe(true)
 
     // With $8,000 in cash it can.
     const sold = await downgraded('u_down_sold', '8000')
@@ -228,7 +231,7 @@ describe('a plan downgraded below the capital', () => {
     expect(dec((await bookRow(sold.agentId, 'live')).cashUsd).eq(500)).toBe(true)
   })
 
-  it('does not let a detour through paper put the live book back to work above the capital', async () => {
+  it('lets the owner go live again after a detour through paper, without putting cash back into the live book', async () => {
     const { userId, agentId } = await downgraded('u_down_detour', '2000')
     expect(await saveAgentSettings(db, userId, agentId, settings('10000', 'paper', PLANS.pilot))).toBe('saved')
     // In paper the cut is never refused. The idle live book gives up its $2,000 of cash and keeps the BTC.
@@ -237,9 +240,9 @@ describe('a plan downgraded below the capital', () => {
     expect(dec(idle.cashUsd).eq(0)).toBe(true)
     expect(dec(idle.capitalUsd).eq(8000)).toBe(true)
 
-    // Going live at $2,500 would leave $8,000 under management.
-    expect(await saveAgentSettings(db, userId, agentId, settings('2500', 'auto', PLANS.pilot))).toBe('capital-in-use')
-    expect(await agentRow(agentId)).toMatchObject({ mode: 'paper', policy: { capitalUsd: '2500' } })
+    // Going live at $2,500 is saved. The live book still holds $8,000 against $2,500 and owes the difference from its sales.
+    expect(await saveAgentSettings(db, userId, agentId, settings('2500', 'auto', PLANS.pilot))).toBe('saved')
+    expect(await agentRow(agentId)).toMatchObject({ mode: 'auto', policy: { capitalUsd: '2500' } })
     const live = await bookRow(agentId, 'live')
     expect(dec(live.cashUsd).eq(0)).toBe(true)
     expect(dec(live.capitalUsd).eq(8000)).toBe(true)

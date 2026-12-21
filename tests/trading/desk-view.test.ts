@@ -4,7 +4,7 @@
  * Coinbase link's state.
  */
 import { describe, expect, it } from 'vitest'
-import { analystLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
+import { analystLine, capitalOwedLine, deskBook, linkStatus, missingDataLine, modeOptions, orderMeta, planNotice } from '@/lib/trading/desk-view'
 import { defaultPolicy } from '@/lib/trading/limits'
 import { dec } from '@/lib/trading/money'
 import type { AgentMode, AgentPortfolio, AgentStatus } from '@/lib/trading/types'
@@ -39,8 +39,8 @@ describe('the desk headline', () => {
 
 describe('the notice when the plan no longer covers a live agent', () => {
   const live = (capitalUsd: number, mode: AgentMode = 'auto', status: AgentStatus = 'active') => ({ mode, status, policy: defaultPolicy('conservative', capitalUsd) })
-  /** A Coinbase link that can trade, with platform trading on: what a sell needs besides an active agent. */
-  const canSell = { link: { linked: true, needsReauth: false, canTrade: true }, platformHalted: false }
+  /** A Coinbase link that can trade, with platform trading on and no live order unsettled: what a sell needs besides an active agent. */
+  const canSell = { link: { linked: true, needsReauth: false, canTrade: true }, platformHalted: false, unsettledLiveOrder: false }
   const lapsed = (sells: string) => `Buying is off: live trading needs an active subscription. ${sells} To buy again, renew your plan. You can also switch to paper, which stops live trading.`
 
   it('says buying is off, the agent can still sell, and to renew, when there is no active subscription', () => {
@@ -73,10 +73,30 @@ describe('the notice when the plan no longer covers a live agent', () => {
     ]) expect(notice).not.toContain('can still sell')
   })
 
+  it('does not say the agent can sell while an earlier live order is unsettled, and says why', () => {
+    const notice = planNotice(live(1_000), null, { ...canSell, unsettledLiveOrder: true })
+    expect(notice).toBe(lapsed('The agent cannot sell until an earlier order is settled.'))
+    expect(notice).not.toContain('can still sell')
+  })
+
   it('says nothing when the plan covers the agent, or in paper mode', () => {
     expect(planNotice(live(2_500), { plan: 'pilot', status: 'active' }, canSell)).toBeNull()
     expect(planNotice(live(25_000, 'approval'), { plan: 'desk', status: 'trialing' }, canSell)).toBeNull()
     expect(planNotice(live(10_000, 'paper'), null, canSell)).toBeNull()
+  })
+})
+
+describe('the warning when the book holds more capital than the agent is set to', () => {
+  it('says how much the book is returning and that the agent buys nothing until its sales return it', () => {
+    expect(capitalOwedLine({ capitalUsd: '8000' }, '2500')).toBe(
+      'This book holds $5,500.00 more than the capital you set. The agent buys nothing until its sales have returned it.',
+    )
+  })
+
+  it('says nothing when the book holds the capital or less, or has not been opened', () => {
+    expect(capitalOwedLine({ capitalUsd: '2500' }, '2500')).toBeNull()
+    expect(capitalOwedLine({ capitalUsd: '2000' }, '2500')).toBeNull()
+    expect(capitalOwedLine(undefined, '2500')).toBeNull()
   })
 })
 
